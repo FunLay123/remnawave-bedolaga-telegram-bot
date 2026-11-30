@@ -324,8 +324,11 @@ containers отсутствуют, поэтому initial Restic read идёт �
 trusted inputs. Пример (не выполнять вслепую): `docker-compose.yml` и
 `docker-compose.local.yml`; actual input вводится prompt'ом.
 
-1. Восстанови из офлайн-копии `rclone.conf` и файл пароля Restic. Не выполняй
-   `restic init`.
+1. Восстанови из офлайн-копии креды бэкенда и файл пароля Restic. Для
+   `rclone:`-репозитория это `rclone.conf`; для `s3:`/B2 — файл с
+   `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_DEFAULT_REGION`
+   (по умолчанию `/etc/remnawave-backup/b2.env`, путь переопределяется
+   `BACKUP_CREDENTIALS_FILE`). Не выполняй `restic init`.
 2. До установки application `.env` используй только standalone backup Compose.
    Он не читает application stack, не подключает panel network и не запускает
    `backup` loop. Собери только backup image и прочитай снапшот:
@@ -350,6 +353,8 @@ install -d -m 700 "$RESTORE_DIR"
 # export BACKUP_RESTIC_REPOSITORY='rclone:gdrive:remnawave-restic'
 # export BACKUP_RCLONE_CONFIG_DIR='/etc/remnawave-backup/rclone'
 # export BACKUP_RESTIC_PASSWORD_FILE='/etc/remnawave-backup/restic-password'
+# Для s3:/B2 — тот же файл, что использует рабочий backup-сервис:
+# export BACKUP_CREDENTIALS_FILE='/etc/remnawave-backup/b2.env'
 
 dc_bootstrap run --rm --no-deps -T --entrypoint restic backup   --no-cache snapshots
 if [ -z "${SNAPSHOT_ID:-}" ]; then

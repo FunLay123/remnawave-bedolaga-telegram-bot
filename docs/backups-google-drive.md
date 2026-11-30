@@ -76,7 +76,15 @@ Redis и логи в снапшот не входят. Монтированны�
 |---|---|---|
 | rclone config с OAuth-токеном | `/etc/remnawave-backup/rclone/rclone.conf` | `0600`, каталог `0700` |
 | Пароль Restic | `/etc/remnawave-backup/restic-password` | `0400` |
+| Ключи S3/B2 (опционально) | `/etc/remnawave-backup/b2.env` | `0600` |
 | Опциональный ping URL | `/etc/remnawave-backup/ping-url` | `0400` |
+
+Ключи доступа к репозиторию (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+`AWS_DEFAULT_REGION`) **нельзя** держать в `.env`: `.env` уезжает внутрь каждого
+снапшота, а такой ключ даёт право записи и удаления в бакете. Утечка `.env`
+тогда означала бы не «прочитали бэкап», а «снесли все бэкапы». Файл читается
+через `env_file` с `required: false`, поэтому для rclone-репозитория его можно
+не создавать. Путь переопределяется `BACKUP_CREDENTIALS_FILE`.
 
 `rclone` должен иметь возможность **писать** в свой каталог: при обновлении
 access token он переписывает config. Поэтому каталог rclone монтируется `rw`, а
@@ -146,6 +154,59 @@ chmod 400 /etc/remnawave-backup/restic-password
 Сохрани **сам пароль** (не только файл) в офлайн-менеджере паролей. Потеря
 пароля означает потерю всех снапшотов: Restic не сможет их расшифровать.
 Пароль не печатается в логи и не передаётся через `.env`.
+
+## 2a. Альтернатива: S3-совместимый бэкенд (Backblaze B2, R2)
+
+Rclone и OAuth — не единственный вариант. `restic` умеет `s3:` нативно, и для
+Backblaze B2 это **рекомендуемый** путь: сам restic пишет, что из-за проблем с
+обработкой ошибок в используемой им B2-библиотеке нативный `b2:`-бэкенд лучше не
+применять. Плюс у S3-бэкенда нет refresh-token'ов, а значит нет и 7-дневного
+сюрприза Testing-режима OAuth.
+
+Отдельный бакет — обязательное условие: он не должен делить квоту с личными
+файлами. Google Drive на 15 ГиБ, забитый личными видео, роняет бэкапы с
+`storageQuotaExceeded`, хотя репозиторий занимает десятки мегабайт.
+
+1. Создай бакет. Для S3-совместимого API имя — **только строчные буквы**:
+   `bot-asteria-restic`, Private, Default Encryption включён. Endpoint указан на
+   странице бакета, например `s3.eu-central-003.backblazeb2.com`.
+2. Создай Application Key, ограниченный этим бакетом, Read and Write, и
+   **обязательно** с галкой *Allow List All Bucket Names*. Без неё клиент
+   получает `401` на `b2_list_buckets`, и restic падает с
+   `NewBucket: b2_list_buckets: 401`.
+3. Ключи — в файл вне репозитория (см. таблицу выше):
+
+```bash
+install -m 600 /dev/null /etc/remnawave-backup/b2.env
+cat > /etc/remnawave-backup/b2.env <<'EOF'
+AWS_ACCESS_KEY_ID=<keyID>
+AWS_SECRET_ACCESS_KEY=<applicationKey>
+AWS_DEFAULT_REGION=eu-central-003
+EOF
+```
+
+4. В `.env` только несекретное:
+
+```dotenv
+BACKUP_RESTIC_REPOSITORY=s3:https://s3.eu-central-003.backblazeb2.com/bot-asteria-restic
+```
+
+5. Инициализация — как в разделе 4, но переменные пробрасываются **без знака
+   равенства**: `-e VAR=` присваивает пустую строку и перекрывает окружение.
+
+```bash
+set -a; . /etc/remnawave-backup/b2.env; set +a
+docker compose --profile backup run --rm --no-deps \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_DEFAULT_REGION \
+  --entrypoint restic backup --no-cache init
+```
+
+Для Cloudflare R2: `s3:https://<account>.r2.cloudflarestorage.com/<bucket>` и
+`AWS_DEFAULT_REGION=auto`.
+
+`rclone.conf` при `s3:`-репозитории не нужен: preflight проверяет его только для
+`rclone:`-путей. Compose-файлы передают креды через `env_file` с
+`required: false`, поэтому отсутствие файла не ломает rclone-развёртывания.
 
 ## 3. Переменные `.env`
 

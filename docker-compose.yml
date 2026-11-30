@@ -110,6 +110,12 @@ services:
     # Restic may be in the middle of an upload.  SIGTERM stops the loop after
     # the current operation; this grace period does not cancel an active upload.
     stop_grace_period: 2m
+    # S3/B2 credentials stay outside the repository: the file is root-only on
+    # the host and is never captured into a snapshot.  Optional, so rclone
+    # deployments keep working without it.
+    env_file:
+      - path: ${BACKUP_CREDENTIALS_FILE:-/etc/remnawave-backup/b2.env}
+        required: false
     depends_on:
       postgres:
         condition: service_healthy

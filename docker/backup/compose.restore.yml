@@ -3,6 +3,12 @@ services:
   backup:
     build:
       context: .
+    # S3/B2 credentials live outside the repository and outside every snapshot
+    # (they grant delete on the repository, so they must not travel inside it).
+    # Optional: rclone-backed repositories do not need this file.
+    env_file:
+      - path: ${BACKUP_CREDENTIALS_FILE:-/etc/remnawave-backup/b2.env}
+        required: false
     environment:
       RESTIC_REPOSITORY: '${BACKUP_RESTIC_REPOSITORY:-rclone:gdrive:remnawave-restic}'
       RESTIC_PASSWORD_FILE: /run/secrets/restic-password
