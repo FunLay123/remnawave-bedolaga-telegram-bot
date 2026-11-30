@@ -339,12 +339,19 @@ async def handle_connect_subscription(
 
         keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
 
+        connect_message = texts.t(
+            'SUBSCRIPTION_CONNECT_CHOICE_MESSAGE',
+            '<tg-emoji emoji-id="5206508932742269444">☔</tg-emoji> <b>Выберите приложение</b>',
+        )
+        # Ссылка подписки — как в разделе «Подписка»: в цитате и <code>,
+        # чтобы копировалась тапом. При скрытой ссылке (HIDE_SUBSCRIPTION_LINK)
+        # оставляем только заголовок.
+        if not hide_subscription_link:
+            quote_tag = 'blockquote expandable' if settings.is_happ_cryptolink_mode() else 'blockquote'
+            connect_message += f'\n\n<{quote_tag}><code>{subscription_link}</code></blockquote>'
+
         await callback.message.edit_text(
-            texts.t(
-                'SUBSCRIPTION_CONNECT_CHOICE_MESSAGE',
-                '<tg-emoji emoji-id="5206508932742269444">☔</tg-emoji> <b>Выберите приложение</b>\n'
-                '<blockquote>Настройки импортируются автоматически</blockquote>',
-            ),
+            connect_message,
             reply_markup=keyboard,
             parse_mode='HTML',
         )

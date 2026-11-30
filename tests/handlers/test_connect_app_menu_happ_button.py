@@ -98,6 +98,48 @@ async def test_happ_button_appears_when_stored_crypto_link_is_missing(monkeypatc
 
 
 @pytest.mark.anyio('asyncio')
+async def test_app_choice_screen_shows_subscription_link_in_quote(monkeypatch):
+    """В цитате — ссылка подписки, как на странице «Подписка», а не старая подсказка."""
+    callback = _make_callback()
+    user = SimpleNamespace(language='ru', id=1)
+    subscription = _make_subscription(crypto_link='happ://crypt5/stored')
+
+    monkeypatch.setattr(links_mod, '_resolve_subscription', AsyncMock(return_value=(subscription, 1)))
+    monkeypatch.setattr(links_mod.settings, 'CONNECT_BUTTON_MODE', 'happ_incy_cryptolink')
+    monkeypatch.setattr(links_mod.settings, 'HAPP_CRYPTOLINK_REDIRECT_TEMPLATE', 'https://example.test/r?to=')
+    monkeypatch.setattr(links_mod.settings, 'MULTI_TARIFF_ENABLED', False)
+    monkeypatch.setattr(links_mod.settings, 'HIDE_SUBSCRIPTION_LINK', False)
+    monkeypatch.setattr(links_mod, 'get_happ_download_button_row', lambda texts: None)
+
+    await links_mod.handle_connect_subscription(callback, user, AsyncMock())
+
+    text = callback.message.edit_text.await_args.args[0]
+    assert f'<blockquote><code>{subscription.subscription_url}</code></blockquote>' in text
+    assert 'Настройки импортируются автоматически' not in text
+
+
+@pytest.mark.anyio('asyncio')
+async def test_app_choice_screen_omits_link_when_it_is_hidden(monkeypatch):
+    """При HIDE_SUBSCRIPTION_LINK ссылка не показывается — как на странице «Подписка»."""
+    callback = _make_callback()
+    user = SimpleNamespace(language='ru', id=1)
+    subscription = _make_subscription(crypto_link='happ://crypt5/stored')
+
+    monkeypatch.setattr(links_mod, '_resolve_subscription', AsyncMock(return_value=(subscription, 1)))
+    monkeypatch.setattr(links_mod.settings, 'CONNECT_BUTTON_MODE', 'happ_incy_cryptolink')
+    monkeypatch.setattr(links_mod.settings, 'HAPP_CRYPTOLINK_REDIRECT_TEMPLATE', 'https://example.test/r?to=')
+    monkeypatch.setattr(links_mod.settings, 'MULTI_TARIFF_ENABLED', False)
+    monkeypatch.setattr(links_mod.settings, 'HIDE_SUBSCRIPTION_LINK', True)
+    monkeypatch.setattr(links_mod, 'get_happ_download_button_row', lambda texts: None)
+
+    await links_mod.handle_connect_subscription(callback, user, AsyncMock())
+
+    text = callback.message.edit_text.await_args.args[0]
+    assert '<blockquote>' not in text
+    assert subscription.subscription_url not in text
+
+
+@pytest.mark.anyio('asyncio')
 async def test_stored_crypto_link_is_used_without_generation(monkeypatch):
     subscription = _make_subscription(crypto_link='happ://crypt5/stored')
     db = SimpleNamespace(commit=AsyncMock())
