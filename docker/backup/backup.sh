@@ -32,6 +32,14 @@ REQUIRE_TMPFS=${BACKUP_RESTIC_REQUIRE_TMPFS:-true}
 COMPOSE_FILES=${BACKUP_COMPOSE_FILES:-}
 COMPOSE_PROJECT=${BACKUP_COMPOSE_PROJECT:-}
 
+# Restic re-reads the repository index on every invocation.  Without a cache it
+# downloads the index files from the backend each time, which costs Class B
+# transactions on S3-compatible providers (Backblaze B2 meters reads and caps
+# them per day).  A persistent cache directory removes that repeated read; when
+# none is configured we keep --no-cache so the container writable layer cannot
+# grow without bound.
+CACHE_DIR=${RESTIC_CACHE_DIR:-}
+
 # Standard Restic overrides win.  The fallback is deliberately a dedicated
 # repository, never the legacy remnawave-bot/ GFS folder.
 RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-rclone:gdrive:remnawave-restic}}
@@ -64,6 +72,16 @@ log() {
 
 error() {
     printf '[%s] ERROR: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
+}
+
+# Run restic with a persistent cache when one is configured.  The flag is added
+# here rather than at each call site so backup, forget and prune stay consistent.
+restic_run() {
+    if [ -n "$CACHE_DIR" ]; then
+        restic "$@"
+    else
+        restic --no-cache "$@"
+    fi
 }
 
 valid_uint() {
@@ -296,6 +314,13 @@ prepare_state() {
         return 1
     fi
     chmod 700 "$STATE_DIR" 2>/dev/null || true
+    if [ -n "$CACHE_DIR" ]; then
+        if ! mkdir -p "$CACHE_DIR"; then
+            error "cannot create restic cache directory: $CACHE_DIR"
+            return 1
+        fi
+        chmod 700 "$CACHE_DIR" 2>/dev/null || true
+    fi
 }
 
 prepare_stage() {
@@ -617,7 +642,7 @@ run_backup() {
     log "snapshot: restic backup --stdin-filename remnawave-backup.tar (dry-run=$DRY_RUN)"
     set -- backup
     [ "$DRY_RUN" -eq 1 ] && set -- backup --dry-run
-    set -- "$@" --no-cache \
+    set -- "$@" \
         --host "$RESTIC_HOST" \
         --group-by "$RESTIC_GROUP_BY" \
         --tag "$RESTIC_TAG" \
@@ -626,7 +651,7 @@ run_backup() {
         --stdin-filename remnawave-backup.tar \
         --stdin-from-command \
         -- tar -C "$WORK_DIR" -cf - -T "$WORK_DIR/snapshot.members"
-    restic "$@"
+    restic_run "$@"
     restic_rc=$?
 
     if [ "$restic_rc" -ne 0 ]; then
@@ -676,7 +701,7 @@ run_maintenance() {
             return 1
         fi
     fi
-    set -- forget --no-cache \
+    set -- forget \
         --host "$RESTIC_HOST" \
         --tag "$RESTIC_TAG" \
         --group-by "$RESTIC_GROUP_BY" \
@@ -687,14 +712,14 @@ run_maintenance() {
         --keep-monthly "$KEEP_MONTHLY"
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        restic "$@" --dry-run
+        restic_run "$@" --dry-run
         forget_rc=$?
         if [ "$forget_rc" -eq 0 ]; then
-            restic prune --no-cache --dry-run
+            restic_run prune --dry-run
             forget_rc=$?
         fi
     else
-        restic "$@" --prune
+        restic_run "$@" --prune
         forget_rc=$?
     fi
 
