@@ -396,6 +396,11 @@ async def test_yookassa_manual_check_does_not_render_for_pending(monkeypatch: py
     )
     builder = MagicMock(return_value=('fallback text', 'fallback markup'))
     monkeypatch.setattr(yookassa_handlers, 'build_payment_fallback', builder)
+    monkeypatch.setattr(
+        yookassa_handlers,
+        'PaymentService',
+        lambda bot: SimpleNamespace(get_yookassa_payment_status=AsyncMock(return_value=None)),
+    )
 
     callback = SimpleNamespace(
         data='check_yookassa_17',

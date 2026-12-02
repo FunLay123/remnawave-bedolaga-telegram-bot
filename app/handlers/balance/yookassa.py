@@ -493,6 +493,23 @@ async def check_yookassa_payment_status(callback: types.CallbackQuery, db: Async
             await callback.answer('❌ Платеж не найден', show_alert=True)
             return
 
+        # Показываем актуальный статус, а не только локальную копию: при
+        # задержке или потере webhook запись может оставаться pending, хотя
+        # платёж уже прошёл. Финальные статусы не перепроверяем — там уже
+        # нечего менять.
+        if payment.status in {'pending', 'waiting_for_capture'}:
+            try:
+                payment_service = PaymentService(getattr(callback, 'bot', None))
+                refreshed = await payment_service.get_yookassa_payment_status(db, local_payment_id)
+                if refreshed and refreshed.get('payment') is not None:
+                    payment = refreshed['payment']
+            except Exception as live_error:
+                logger.warning(
+                    'Не удалось проверить статус платежа YooKassa в реальном времени',
+                    local_payment_id=local_payment_id,
+                    error=live_error,
+                )
+
         status_emoji = {
             'pending': '⏳',
             'waiting_for_capture': '⌛',
