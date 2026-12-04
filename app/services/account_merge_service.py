@@ -935,26 +935,24 @@ async def execute_merge(
     #
     # Удаляем строго парную строку: у secondary может быть несколько наград за
     # подключение от РАЗНЫХ пригласивших, и сносить все подряд нельзя — чужая
-    # (легитимная) награда исчезла бы из чужого лимита.
+    # (легитимная) награда исчезла бы из чужого лимита. Пару берём подзапросом
+    # по событию secondary: это один DELETE без чтения ORM-объекта.
     primary_has_connection_event = (
         await db.execute(
             select(ReferralConnectionEvent.id).where(ReferralConnectionEvent.referee_id == primary.id).limit(1)
         )
     ).scalar_one_or_none()
     if primary_has_connection_event is not None:
-        secondary_event = (
-            await db.execute(
-                select(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id).limit(1)
+        secondary_referrer_ids = select(ReferralConnectionEvent.referrer_id).where(
+            ReferralConnectionEvent.referee_id == secondary.id
+        )
+        await db.execute(
+            delete(ReferralEarning).where(
+                ReferralEarning.user_id.in_(secondary_referrer_ids),
+                ReferralEarning.referral_id == secondary.id,
+                ReferralEarning.reason == REASON_CONNECTION_BONUS,
             )
-        ).scalar_one_or_none()
-        if secondary_event is not None:
-            await db.execute(
-                delete(ReferralEarning).where(
-                    ReferralEarning.user_id == secondary_event.referrer_id,
-                    ReferralEarning.referral_id == secondary.id,
-                    ReferralEarning.reason == REASON_CONNECTION_BONUS,
-                )
-            )
+        )
         await db.execute(delete(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id))
 
     # 8b. Переназначение оставшихся записей.
