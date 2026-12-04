@@ -117,6 +117,67 @@ async def test_event_collision_keeps_primary_terminal_state(monkeypatch):
         assert events[0].status == 'rewarded'
 
 
+async def test_event_collision_does_not_touch_other_referrers_ledger(monkeypatch):
+    """Удаляется только парная награда, а не все награды реферала.
+
+    У secondary может быть награда за подключение от ДРУГОГО пригласившего —
+    она легитимна и должна остаться в его лимите.
+    """
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1), _user(2, referred_by_id=4), _user(4), _user(5)])
+        await db.flush()
+        db.add_all(
+            [
+                ReferralConnectionEvent(referrer_id=4, referee_id=1, status='rewarded', days_granted=3),
+                ReferralEarning(
+                    user_id=4,
+                    referral_id=1,
+                    amount_kopeks=0,
+                    reason=REASON_CONNECTION_BONUS,
+                    reward_type=ReferralRewardType.DAYS.value,
+                    level=1,
+                    days_granted=3,
+                ),
+                ReferralConnectionEvent(referrer_id=4, referee_id=2, status='rewarded', days_granted=3),
+                ReferralEarning(
+                    user_id=4,
+                    referral_id=2,
+                    amount_kopeks=0,
+                    reason=REASON_CONNECTION_BONUS,
+                    reward_type=ReferralRewardType.DAYS.value,
+                    level=1,
+                    days_granted=3,
+                ),
+                # Чужая награда: другой пригласивший (5) за того же secondary.
+                ReferralEarning(
+                    user_id=5,
+                    referral_id=2,
+                    amount_kopeks=0,
+                    reason=REASON_CONNECTION_BONUS,
+                    reward_type=ReferralRewardType.DAYS.value,
+                    level=1,
+                    days_granted=3,
+                ),
+            ]
+        )
+        await db.commit()
+
+        await _merge(db, 1, 2)
+
+        earnings = list(
+            (
+                await db.execute(
+                    select(ReferralEarning)
+                    .where(ReferralEarning.reason == REASON_CONNECTION_BONUS)
+                    .order_by(ReferralEarning.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [(row.user_id, row.referral_id) for row in earnings] == [(4, 1), (5, 1)]
+
+
 async def test_event_collision_also_removes_duplicate_ledger_row(monkeypatch):
     """Коллизия события не оставляет вторую награду: окно 15 дней считает ledger.
 
@@ -160,11 +221,7 @@ async def test_event_collision_also_removes_duplicate_ledger_row(monkeypatch):
         assert events[0].referee_id == 1
 
         earnings = list(
-            (
-                await db.execute(
-                    select(ReferralEarning).where(ReferralEarning.reason == REASON_CONNECTION_BONUS)
-                )
-            )
+            (await db.execute(select(ReferralEarning).where(ReferralEarning.reason == REASON_CONNECTION_BONUS)))
             .scalars()
             .all()
         )

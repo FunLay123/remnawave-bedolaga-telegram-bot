@@ -932,18 +932,29 @@ async def execute_merge(
     # Поэтому убираем награду secondary целиком до общего переноса: событие и
     # ledger-строку. Уже выданные пригласившему дни не откатываются — их не
     # вернуть корректно, — но в лимит они больше не попадают.
+    #
+    # Удаляем строго парную строку: у secondary может быть несколько наград за
+    # подключение от РАЗНЫХ пригласивших, и сносить все подряд нельзя — чужая
+    # (легитимная) награда исчезла бы из чужого лимита.
     primary_has_connection_event = (
         await db.execute(
             select(ReferralConnectionEvent.id).where(ReferralConnectionEvent.referee_id == primary.id).limit(1)
         )
     ).scalar_one_or_none()
     if primary_has_connection_event is not None:
-        await db.execute(
-            delete(ReferralEarning).where(
-                ReferralEarning.referral_id == secondary.id,
-                ReferralEarning.reason == REASON_CONNECTION_BONUS,
+        secondary_event = (
+            await db.execute(
+                select(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id).limit(1)
             )
-        )
+        ).scalar_one_or_none()
+        if secondary_event is not None:
+            await db.execute(
+                delete(ReferralEarning).where(
+                    ReferralEarning.user_id == secondary_event.referrer_id,
+                    ReferralEarning.referral_id == secondary.id,
+                    ReferralEarning.reason == REASON_CONNECTION_BONUS,
+                )
+            )
         await db.execute(delete(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id))
 
     # 8b. Переназначение оставшихся записей.

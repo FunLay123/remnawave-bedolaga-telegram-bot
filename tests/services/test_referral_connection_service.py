@@ -49,6 +49,7 @@ def _pin_settings(monkeypatch) -> None:
     monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CAP_DAYS', 15)
     monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_EXPIRY_DAYS', 30)
     monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_REQUIRE_HWID', True)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CLOCK_SKEW_SECONDS', 60)
     monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CHECK_INTERVAL_MINUTES', 30)
 
 
@@ -446,6 +447,43 @@ async def test_connection_older_than_registration_is_not_new(monkeypatch, tmp_pa
 
         assert result.status == 'not_new'
         assert await _connection_ledger(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_connection_inside_clock_skew_is_accepted(monkeypatch, tmp_path):
+    """Панель и БД расходятся на секунды — легитимная пара не должна закрываться."""
+    _pin_settings(monkeypatch)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CLOCK_SKEW_SECONDS', 60)
+    async with _database(monkeypatch, tmp_path) as maker:
+        registered = datetime.now(UTC) - timedelta(days=5)
+        await _seed_pair(maker, anchor_created_at=registered)
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (registered - timedelta(seconds=30), ['referee-device'])},
+        )
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        assert result.days_granted == 3
+
+
+@pytest.mark.asyncio
+async def test_connection_beyond_clock_skew_is_not_new(monkeypatch, tmp_path):
+    """Расхождение больше допуска — это уже существующий аккаунт, не новый."""
+    _pin_settings(monkeypatch)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CLOCK_SKEW_SECONDS', 60)
+    async with _database(monkeypatch, tmp_path) as maker:
+        registered = datetime.now(UTC) - timedelta(days=5)
+        await _seed_pair(maker, anchor_created_at=registered)
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (registered - timedelta(seconds=61), ['referee-device'])},
+        )
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'not_new'
 
 
 @pytest.mark.asyncio

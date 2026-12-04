@@ -1025,3 +1025,33 @@ async def test_reward_devices_panel_lookup_is_bounded(monkeypatch):
         )
 
         assert created == 0
+
+
+@pytest.mark.asyncio
+async def test_background_device_tasks_are_drained_on_shutdown(monkeypatch):
+    """Остановка приложения не должна оставлять спящие фоновые задачи."""
+    import app.services.referral_purchase_service as module
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _sleeper(result):
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(module, '_record_first_purchase_devices_with_retries', _sleeper)
+
+    result = module.FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1)
+    module._schedule_first_purchase_device_recording(result)
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    assert len(module._first_purchase_device_tasks) == 1
+
+    await module.stop_first_purchase_device_tasks()
+
+    assert cancelled.is_set()
+    assert module._first_purchase_device_tasks == set()

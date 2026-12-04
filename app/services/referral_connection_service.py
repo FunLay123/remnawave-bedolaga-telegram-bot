@@ -348,9 +348,12 @@ class ReferralConnectionService:
                 )
 
             # Допуск на расхождение часов: firstConnectedAt приходит от панели,
-            # anchor.created_at — от БД. Пара секунд разницы не должна навсегда
-            # закрывать пару как «подключился до регистрации».
-            if first_connected_at < anchor_created_at - timedelta(minutes=1):
+            # anchor.created_at — от БД. Без допуска пара секунд разницы навсегда
+            # закрывала бы легитимную пару как «подключился до регистрации», но
+            # и слишком широкий допуск позволил бы наградить уже существующий
+            # аккаунт. Поэтому допуск вынесен в настройку.
+            skew = timedelta(seconds=max(0, int(settings.REFERRAL_CONNECTION_CLOCK_SKEW_SECONDS)))
+            if first_connected_at < anchor_created_at - skew:
                 return await self._record_terminal(
                     db,
                     referrer_id=referrer_id,

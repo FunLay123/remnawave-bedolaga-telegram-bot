@@ -1100,6 +1100,15 @@ async def main():
             except asyncio.CancelledError:
                 pass
 
+        # Фоновые записи HWID первой покупки могут спать между попытками —
+        # гасим их явно, иначе они переживут остановку.
+        try:
+            from app.services.referral_purchase_service import stop_first_purchase_device_tasks
+
+            await stop_first_purchase_device_tasks()
+        except Exception as error:
+            logger.warning('Не удалось остановить фоновые задачи записи HWID', error=error)
+
         if daily_subscription_task and not daily_subscription_task.done():
             logger.info('ℹ️ Остановка сервиса суточных подписок...')
             daily_subscription_service.stop_monitoring()

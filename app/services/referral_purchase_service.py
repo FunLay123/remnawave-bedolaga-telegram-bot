@@ -875,6 +875,23 @@ def _schedule_first_purchase_device_recording(result: FirstPurchaseResult) -> No
     task.add_done_callback(_first_purchase_device_tasks.discard)
 
 
+async def stop_first_purchase_device_tasks() -> None:
+    """Отменить и дождаться фоновых записей HWID при остановке приложения.
+
+    Задача может спать между попытками; без явной отмены она осталась бы
+    висеть на всё время shutdown. Отмена — штатный путь: незаписанное
+    устройство просто не попадёт в антифрод, награда к этому моменту уже
+    закоммичена.
+    """
+    tasks = list(_first_purchase_device_tasks)
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    _first_purchase_device_tasks.clear()
+
+
 async def _record_first_purchase_devices_with_retries(result: FirstPurchaseResult) -> None:
     """Записать устройства с повторами: сбой панели не должен терять защиту."""
     for attempt in range(1, _FIRST_PURCHASE_HWID_ATTEMPTS + 1):
