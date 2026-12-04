@@ -1,7 +1,7 @@
 import asyncio
 import html
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -95,6 +95,26 @@ logger = structlog.get_logger(__name__)
 
 _registration_invite_service = RegistrationInviteService()
 _registration_access_service = RegistrationAccessService(invite_validator=_registration_invite_service)
+
+
+def _within_retroactive_referral_window(user: User, *, now: datetime | None = None) -> bool:
+    """Разрешить позднюю привязку только для гонки создания аккаунта Mini App.
+
+    /start по реферальной ссылке может прийти уже после того, как веб-приложение
+    создало строку пользователя, — только в этом случае пригласившего ещё можно
+    записать. Обычное нажатие ссылки старым аккаунтом привязки не даёт: окно
+    отсчитывается от ``created_at`` и ограничено первыми минутами жизни строки.
+    """
+    created_at = getattr(user, 'created_at', None)
+    if created_at is None:
+        return False
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    age = moment - created_at
+    return timedelta(0) <= age <= timedelta(minutes=settings.REFERRAL_RETROACTIVE_WINDOW_MINUTES)
 
 
 def _registration_invite_payload(data: dict[str, Any], start_parameter: str | None = None) -> str | None:
@@ -1501,7 +1521,7 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
                     await save_pending_referral(message.from_user.id, referral_code, referrer.id)
                 except Exception as exc:
                     logger.warning('Failed to persist pending referral', referral_code=referral_code, error=exc)
-            elif db_user.referred_by_id is None:
+            elif db_user.referred_by_id is None and _within_retroactive_referral_window(db_user):
                 # RACE FIX: the miniapp may have created the user row
                 # between the /start link click and this handler firing
                 # (e.g. user tapped the WebApp menu button immediately
@@ -2479,8 +2499,18 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=callback.from_user.id)
 
-        # Prevent self-referral when partner re-registers via own campaign link
+        # Prevent self-referral when partner re-registers via own campaign link.
+        # Beyond the window the account is not the Mini App race case: applying
+        # the code would attach a referrer to a long-lived account.
         safe_referrer_id = referrer_id if referrer_id != existing_user.id else None
+        if safe_referrer_id is not None and not _within_retroactive_referral_window(existing_user):
+            logger.info(
+                'DELETED-restore: referral attach outside the retroactive window, ignoring',
+                telegram_id=existing_user.telegram_id,
+                referrer_id=safe_referrer_id,
+            )
+            safe_referrer_id = None
+        referrer_id = safe_referrer_id
 
         if not await _bind_registration_invite(
             db, decision=access_decision, user=existing_user, answer_func=callback.message.answer, texts=texts
@@ -2585,7 +2615,12 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
             return
         existing_user.status = UserStatus.ACTIVE.value
         existing_user.language = language
-        if referrer_id and referrer_id != existing_user.id and not existing_user.referred_by_id:
+        if (
+            referrer_id
+            and referrer_id != existing_user.id
+            and not existing_user.referred_by_id
+            and _within_retroactive_referral_window(existing_user)
+        ):
             existing_user.referred_by_id = referrer_id
 
         existing_user.updated_at = datetime.now(UTC)
@@ -2597,7 +2632,10 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
 
     await _record_registration_consent(db, user, data)
 
-    if referrer_id and referrer_id != user.id:
+    # Событие регистрации шлём только за фактически записанную привязку: ниже
+    # окна или при уже занятом referred_by_id пригласивший не привязан, и вызов
+    # всё равно вернул бы False с ошибкой в логе.
+    if referrer_id and referrer_id != user.id and user.referred_by_id == referrer_id:
         try:
             await process_referral_registration(db, user.id, referrer_id, callback.bot)
             logger.info('✅ Реферальная регистрация обработана для', user_id=user.id)
@@ -2839,8 +2877,18 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=message.from_user.id)
 
-        # Prevent self-referral when partner re-registers via own campaign link
+        # Prevent self-referral when partner re-registers via own campaign link.
+        # Beyond the window the account is not the Mini App race case: applying
+        # the code would attach a referrer to a long-lived account.
         safe_referrer_id = referrer_id if referrer_id != existing_user.id else None
+        if safe_referrer_id is not None and not _within_retroactive_referral_window(existing_user):
+            logger.info(
+                'DELETED-restore: referral attach outside the retroactive window, ignoring',
+                telegram_id=existing_user.telegram_id,
+                referrer_id=safe_referrer_id,
+            )
+            safe_referrer_id = None
+        referrer_id = safe_referrer_id
 
         if not await _bind_registration_invite(
             db, decision=access_decision, user=existing_user, answer_func=message.answer, texts=texts
@@ -2945,7 +2993,12 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
             return
         existing_user.status = UserStatus.ACTIVE.value
         existing_user.language = language
-        if referrer_id and referrer_id != existing_user.id and not existing_user.referred_by_id:
+        if (
+            referrer_id
+            and referrer_id != existing_user.id
+            and not existing_user.referred_by_id
+            and _within_retroactive_referral_window(existing_user)
+        ):
             existing_user.referred_by_id = referrer_id
 
         existing_user.updated_at = datetime.now(UTC)
@@ -2957,7 +3010,10 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
 
     await _record_registration_consent(db, user, data)
 
-    if referrer_id and referrer_id != user.id:
+    # Событие регистрации шлём только за фактически записанную привязку: ниже
+    # окна или при уже занятом referred_by_id пригласивший не привязан, и вызов
+    # всё равно вернул бы False с ошибкой в логе.
+    if referrer_id and referrer_id != user.id and user.referred_by_id == referrer_id:
         try:
             await process_referral_registration(db, user.id, referrer_id, message.bot)
             logger.info('✅ Реферальная регистрация обработана для', user_id=user.id)

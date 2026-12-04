@@ -1112,8 +1112,12 @@ class TestExecuteMergeSelfReferralPrevention:
 
         assert secondary.referred_by_id is None
 
-    async def test_secondary_referrer_transferred_to_primary(self, monkeypatch):
-        """If primary has no referrer but secondary does, transfer it."""
+    async def test_secondary_referrer_not_transferred_to_primary(self, monkeypatch):
+        """Если у primary нет реферера, привязка secondary НЕ переносится.
+
+        Поздняя привязка ограничена окном гонки Mini App; слияние не должно
+        становиться обходным путём для атрибуции существующего аккаунта.
+        """
         db = _make_db()
         primary = _make_user(id=1, referred_by_id=None)
         secondary = _make_user(id=2, referred_by_id=99)
@@ -1125,7 +1129,7 @@ class TestExecuteMergeSelfReferralPrevention:
         with _patch_remnawave_delete():
             result = await execute_merge(db, 1, 2)
 
-        assert result.referred_by_id == 99
+        assert result.referred_by_id is None
 
     async def test_secondary_referrer_not_transferred_if_primary_has_one(self, monkeypatch):
         """If primary already has a referrer, secondary's is not transferred."""

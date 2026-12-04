@@ -985,10 +985,10 @@ async def execute_merge(
     if primary.referred_by_id == secondary.id:
         primary.referred_by_id = None
 
-    # Переносим реферальную связь secondary → primary (если primary не имеет своей)
-    if primary.referred_by_id is None and secondary.referred_by_id is not None:
-        if secondary.referred_by_id != primary.id:
-            primary.referred_by_id = secondary.referred_by_id
+    # Реферальная связь secondary → primary НЕ переносится: primary — уже
+    # существующий аккаунт, и поздняя привязка пригласившего к нему не
+    # предусмотрена (см. REFERRAL_RETROACTIVE_WINDOW_MINUTES). Иначе слияние
+    # стало бы обходным путём для атрибуции старых аккаунтов.
 
     # 9b. Петля из двух и более звеньев проверками на self-referral выше не ловится.
     await _break_referral_cycle_through(db, primary)

@@ -237,6 +237,21 @@ async def attach_referrer_if_missing(
     referrer: User | None = None
 
     if referral_code:
+        # Окно гонки Mini App. Явный код приходит из URL/FSM/тела запроса и
+        # может быть прислан кем угодно и когда угодно: применяем его только к
+        # аккаунту, созданному минуту назад. Redis-путь ниже не ограничиваем —
+        # /start пишет туда ключ лишь когда пользователя ещё не было, то есть
+        # сам ключ и есть доказательство гонки.
+        from app.handlers.start import _within_retroactive_referral_window
+
+        if not _within_retroactive_referral_window(user):
+            logger.info(
+                'attach_referrer_if_missing: explicit code outside the retroactive window, skipped',
+                user_id=user.id,
+                source=source,
+            )
+            return None
+
         try:
             referrer = await _resolve_by_code(db, referral_code)
         except Exception as exc:

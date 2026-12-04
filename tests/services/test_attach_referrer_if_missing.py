@@ -25,6 +25,7 @@ initData / widget / OIDC). It must be:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -40,12 +41,16 @@ def _user(
     telegram_id: int | None = 555,
     referred_by_id: int | None = None,
     email: str | None = None,
+    created_at: datetime | None = None,
 ) -> SimpleNamespace:
+    # Explicit-code attach is bounded by REFERRAL_RETROACTIVE_WINDOW_MINUTES,
+    # so the default fixture user is a freshly created account.
     return SimpleNamespace(
         id=user_id,
         telegram_id=telegram_id,
         referred_by_id=referred_by_id,
         email=email,
+        created_at=created_at or datetime.now(UTC),
     )
 
 
@@ -221,6 +226,55 @@ async def test_attaches_referrer_from_redis_pending_when_no_code(db: AsyncMock) 
     db.commit.assert_awaited_once()
     fire.assert_awaited_once()
     clear.assert_awaited_once_with(555), 'pending_referral must be cleared after attach'
+
+
+@pytest.mark.asyncio
+async def test_explicit_code_outside_retroactive_window_returns_none(db: AsyncMock) -> None:
+    """Явный код не привязывается к старому аккаунту.
+
+    ``referral_code`` приходит из URL/тела запроса и может быть прислан когда
+    угодно; привязка разрешена только в окне гонки Mini App.
+    """
+    user = _user(created_at=datetime.now(UTC) - timedelta(days=30))
+    referrer = _referrer(user_id=200)
+
+    with (
+        patch('app.database.crud.user.get_user_by_referral_code', AsyncMock(return_value=referrer)) as resolve,
+        patch('app.services.referral_service.process_referral_registration', AsyncMock()) as fire,
+    ):
+        result = await attach_referrer_if_missing(db, user, referral_code='ABCD-EFGH', source='unit_test')
+
+    assert result is None
+    assert user.referred_by_id is None
+    resolve.assert_not_called(), 'код не должен даже резолвиться для аккаунта вне окна'
+    fire.assert_not_called()
+    db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_redis_pending_attach_is_not_window_bound(db: AsyncMock) -> None:
+    """Redis ``pending_referral`` — доказательство гонки и работает без окна.
+
+    /start пишет ключ только когда строки пользователя ещё не было, поэтому
+    старый аккаунт с таким ключом — именно тот случай, ради которого helper и
+    существует.
+    """
+    user = _user(created_at=datetime.now(UTC) - timedelta(days=30))
+    referrer = _referrer(user_id=200)
+
+    with (
+        patch(
+            'app.services.referral_service.get_pending_referral',
+            AsyncMock(return_value={'referrer_id': 200, 'referral_code': 'ABCD'}),
+        ),
+        patch('app.services.referral_service.get_user_by_id', AsyncMock(return_value=referrer)),
+        patch('app.services.referral_service.clear_pending_referral', AsyncMock()),
+        patch('app.services.referral_service.process_referral_registration', AsyncMock()) as fire,
+    ):
+        result = await attach_referrer_if_missing(db, user, source='cabinet_unit_test')
+
+    assert result == 200
+    fire.assert_awaited_once()
 
 
 @pytest.mark.asyncio
