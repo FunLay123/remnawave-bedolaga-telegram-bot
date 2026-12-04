@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 import structlog
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -41,9 +41,11 @@ from app.database.models import (
     PromoGroup,
     PromoOfferLog,
     PromoOfferTemplate,
+    ReferralConnectionEvent,
     ReferralContest,
     ReferralContestEvent,
     ReferralEarning,
+    ReferralRewardDevice,
     RioPayPayment,
     SavedPaymentMethod,
     SentNotification,
@@ -975,6 +977,84 @@ async def execute_merge(
         )
     await db.execute(
         update(ReferralEarning).where(ReferralEarning.referral_id == secondary.id).values(referral_id=primary.id)
+    )
+
+    # 8c. Бонус за первое подключение: события и HWID-награды.
+    # Обе таблицы ссылаются на пользователя дважды (referrer_id и referee_id),
+    # поэтому переносим обе стороны. Порядок важен: строки secondary должны
+    # уехать до его soft-delete, иначе CASCADE-удаление потеряет историю,
+    # которую мерж обязан сохранить, а уникальные индексы проверяются сразу.
+    #
+    # (i) referrer_id — уникальности по этой колонке нет, коллизий не бывает.
+    await db.execute(
+        update(ReferralConnectionEvent)
+        .where(ReferralConnectionEvent.referrer_id == secondary.id)
+        .values(referrer_id=primary.id)
+    )
+    await db.execute(
+        update(ReferralRewardDevice)
+        .where(ReferralRewardDevice.referrer_id == secondary.id)
+        .values(referrer_id=primary.id)
+    )
+
+    # (ii) referee_id события — UNIQUE(referee_id), одно решение на реферала.
+    # Если у primary событие уже есть, его терминальный статус и награда
+    # важнее: событие secondary удаляется целиком, а не перезаписывает чужое.
+    primary_connection_event = await db.execute(
+        select(ReferralConnectionEvent.id).where(ReferralConnectionEvent.referee_id == primary.id).limit(1)
+    )
+    if primary_connection_event.scalar_one_or_none() is not None:
+        await db.execute(delete(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id))
+    await db.execute(
+        update(ReferralConnectionEvent)
+        .where(ReferralConnectionEvent.referee_id == secondary.id)
+        .values(referee_id=primary.id)
+    )
+
+    # (iii) referee_id устройства — UNIQUE(referee_id, hwid, source).
+    # Удаляем только коллизии с primary, остальные строки secondary переносятся.
+    primary_device_keys = select(ReferralRewardDevice.hwid, ReferralRewardDevice.source).where(
+        ReferralRewardDevice.referee_id == primary.id
+    )
+    await db.execute(
+        delete(ReferralRewardDevice).where(
+            ReferralRewardDevice.referee_id == secondary.id,
+            tuple_(ReferralRewardDevice.hwid, ReferralRewardDevice.source).in_(primary_device_keys),
+        )
+    )
+    await db.execute(
+        update(ReferralRewardDevice)
+        .where(ReferralRewardDevice.referee_id == secondary.id)
+        .values(referee_id=primary.id)
+    )
+
+    # (iv) Кросс-реферальные строки между участниками мержа после переноса
+    # начинают ссылаться сами на себя. Оставлять их нельзя: HWID-проверка
+    # считала бы собственное устройство пользователя чужим. Удаляем только
+    # строки, затронутые мержем.
+    merged_event_ids = select(ReferralConnectionEvent.id).where(
+        or_(
+            ReferralConnectionEvent.referrer_id.in_((primary.id, secondary.id)),
+            ReferralConnectionEvent.referee_id.in_((primary.id, secondary.id)),
+        )
+    )
+    await db.execute(
+        delete(ReferralConnectionEvent).where(
+            ReferralConnectionEvent.id.in_(merged_event_ids),
+            ReferralConnectionEvent.referrer_id == ReferralConnectionEvent.referee_id,
+        )
+    )
+    merged_device_ids = select(ReferralRewardDevice.id).where(
+        or_(
+            ReferralRewardDevice.referrer_id.in_((primary.id, secondary.id)),
+            ReferralRewardDevice.referee_id.in_((primary.id, secondary.id)),
+        )
+    )
+    await db.execute(
+        delete(ReferralRewardDevice).where(
+            ReferralRewardDevice.id.in_(merged_device_ids),
+            ReferralRewardDevice.referrer_id == ReferralRewardDevice.referee_id,
+        )
     )
 
     # 9. Переназначение реферальной цепочки (исключая self-referral)
