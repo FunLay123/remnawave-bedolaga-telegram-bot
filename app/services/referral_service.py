@@ -778,6 +778,7 @@ async def process_referral_registration(db: AsyncSession, new_user_id: int, refe
                 await _retry_first_purchase_marker_best_effort(new_user_id, referrer_id, lock_nowait=True)
                 return True
 
+            campaign_id = await get_user_campaign_id(db, new_user_id)
             try:
                 await create_referral_earning(
                     db=db,
@@ -788,6 +789,10 @@ async def process_referral_registration(db: AsyncSession, new_user_id: int, refe
                     reward_type=ReferralRewardType.DAYS.value,
                     level=1,
                     days_granted=0,
+                    # Кампанийная атрибуция исключает реферала из бонуса за
+                    # подключение: такие регистрации оплачены рекламой, а не
+                    # партнёрской ссылкой.
+                    campaign_id=campaign_id,
                 )
             except _DaysOnlyIntegrityError:
                 # Проиграли гонку конкурентной сессии после SELECT: уникальный

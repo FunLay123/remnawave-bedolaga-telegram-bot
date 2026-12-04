@@ -1,10 +1,22 @@
+from sqlalchemy import select
+
 from app.config import Settings, settings
+from app.database.models import (
+    AdvertisingCampaign,
+    AdvertisingCampaignRegistration,
+    Base,
+    ReferralEarning,
+    User,
+)
 from app.services.referral_reward_service import (
     REASON_FIRST_PURCHASE,
     REASON_FIRST_PURCHASE_REFEREE,
     REASON_FIRST_PURCHASE_REGISTERED,
+    REASON_REGISTRATION_DAYS_ONLY,
     REFEREE_DIRECTED_REASONS,
 )
+from app.services.referral_service import process_referral_registration
+from tests.fixtures.sqlite_memory import memory_session
 
 
 def test_first_purchase_reasons_have_the_required_direction():
@@ -128,3 +140,44 @@ def test_withdrawal_stays_enabled_in_legacy_scheme_when_flag_is_on(monkeypatch):
     monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'legacy')
 
     assert settings.is_referral_withdrawal_enabled() is True
+
+
+def _user(uid: int, referred_by_id: int | None = None) -> User:
+    return User(
+        id=uid,
+        telegram_id=1000 + uid,
+        first_name=f'U{uid}',
+        language='ru',
+        balance_kopeks=0,
+        referred_by_id=referred_by_id,
+    )
+
+
+async def test_days_only_anchor_stores_campaign_attribution(monkeypatch):
+    """Якорь регистрации помнит кампанию: по ней подключение исключается из бонуса."""
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    async with memory_session(monkeypatch, list(Base.metadata.sorted_tables)) as db:
+        campaign = AdvertisingCampaign(id=7, name='Ads', start_parameter='ads', bonus_type='none')
+        db.add_all([_user(1), _user(2, referred_by_id=1), campaign])
+        await db.flush()
+        db.add(AdvertisingCampaignRegistration(id=1, campaign_id=7, user_id=2, bonus_type='none'))
+        await db.commit()
+
+        assert await process_referral_registration(db, 2, 1) is True
+        anchor = (
+            await db.execute(select(ReferralEarning).where(ReferralEarning.reason == REASON_REGISTRATION_DAYS_ONLY))
+        ).scalar_one()
+        assert anchor.campaign_id == 7
+
+
+async def test_days_only_anchor_has_no_campaign_for_plain_referral(monkeypatch):
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    async with memory_session(monkeypatch, list(Base.metadata.sorted_tables)) as db:
+        db.add_all([_user(1), _user(2, referred_by_id=1)])
+        await db.commit()
+
+        assert await process_referral_registration(db, 2, 1) is True
+        anchor = (
+            await db.execute(select(ReferralEarning).where(ReferralEarning.reason == REASON_REGISTRATION_DAYS_ONLY))
+        ).scalar_one()
+        assert anchor.campaign_id is None

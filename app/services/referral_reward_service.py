@@ -971,6 +971,9 @@ REASON_FIRST_PURCHASE_REGISTERED = 'referral_first_purchase_registered'
 # contest-событие. ``referral_id`` здесь — приглашённый, как у наград
 # пригласившему, поэтому в ``REFEREE_DIRECTED_REASONS`` её быть не должно.
 REASON_REGISTRATION_DAYS_ONLY = 'referral_registration_days_only'
+# Награда пригласившему за первое подключение реферала к VPN. Получатель —
+# пригласивший, поэтому в ``REFEREE_DIRECTED_REASONS`` этой причины быть не должно.
+REASON_CONNECTION_BONUS = 'referral_connection_bonus'
 
 # Строки, где начисление ушло ПРИГЛАШЁННОМУ, а не пригласившему.
 #

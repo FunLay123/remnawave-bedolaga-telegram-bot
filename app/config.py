@@ -549,6 +549,22 @@ class Settings(BaseSettings):
         return value
 
     REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS: int = 30
+    # Бонус за первое подключение приглашённого (только days_only): пригласивший
+    # получает дни, когда реферал впервые подключается к VPN. Окно и потолок
+    # ограничивают накрутку через пересоздание аккаунтов и HWID.
+    REFERRAL_CONNECTION_BONUS_DAYS: int = 3
+    # За сколько последних дней суммируются выданные за подключения дни.
+    REFERRAL_CONNECTION_WINDOW_DAYS: int = 14
+    # Потолок дней за подключения в окне; при достижении новые подключения
+    # пригласившему ничего не приносят.
+    REFERRAL_CONNECTION_CAP_DAYS: int = 15
+    # Сколько дней после регистрации реферала ждём его первое подключение.
+    REFERRAL_CONNECTION_EXPIRY_DAYS: int = 30
+    # Период фоновой проверки неподключившихся рефералов.
+    REFERRAL_CONNECTION_CHECK_INTERVAL_MINUTES: int = 30
+    # Требовать хотя бы один HWID у реферала: без устройства подключение
+    # неотличимо от накрутки.
+    REFERRAL_CONNECTION_REQUIRE_HWID: bool = True
     # Окно, в котором /start ещё может привязать пригласившего к уже созданной
     # строке пользователя. Закрывает только гонку «Mini App создал аккаунт
     # раньше бота»: обычное нажатие ссылки старым аккаунтом реферала не привяжет.
@@ -4158,6 +4174,19 @@ class Settings(BaseSettings):
     def is_referral_days_only_scheme(self) -> bool:
         """Дни за триал и за первую покупку; деньги/уровни/вывод отключены."""
         return str(self.REFERRAL_REWARD_SCHEME or '').strip().lower() == 'days_only'
+
+    def is_referral_connection_bonus_enabled(self) -> bool:
+        """Бонус за первое подключение реферала (только схема «только дни»).
+
+        Нулевой ``REFERRAL_CONNECTION_BONUS_DAYS`` — это явное «не начислять»,
+        а не «взять значение по умолчанию»: админ, выключивший бонус, не должен
+        получать его обратно после обновления.
+        """
+        return (
+            self.is_referral_program_enabled()
+            and self.is_referral_days_only_scheme()
+            and self.REFERRAL_CONNECTION_BONUS_DAYS > 0
+        )
 
     def get_referral_levels_mode(self) -> str:
         """Что означает номер уровня: глубина цепочки ('chain') или ранг ('tiers').
