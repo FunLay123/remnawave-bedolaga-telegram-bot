@@ -972,6 +972,10 @@ async def main():
                     ):
                         logger.info('🔄 Перезапуск проверки подключений рефералов...')
                         referral_connection_task = asyncio.create_task(referral_connection_service.start_monitoring())
+                    else:
+                        # Disabled at runtime: keep the finished task reference
+                        # from logging the same outcome every second.
+                        referral_connection_task = None
 
                 # Не завязываемся на auto_verification_active: он защёлкивал
                 # результат ПЕРВОЙ попытки. Если на старте ни один поддерживаемый
