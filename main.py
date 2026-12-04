@@ -39,6 +39,7 @@ from app.services.payment_verification_service import (
 )
 from app.services.premium_traffic_service import premium_traffic_service
 from app.services.reachability.service import reachability_service
+from app.services.referral_connection_service import referral_connection_service
 from app.services.referral_contest_service import referral_contest_service
 from app.services.remnawave_sync_service import remnawave_sync_service
 from app.services.reporting_service import reporting_service
@@ -200,6 +201,7 @@ async def main():
     traffic_monitoring_task = None
     daily_subscription_task = None
     premium_traffic_task = None
+    referral_connection_task = None
     polling_task = None
     web_api_server = None
     telegram_webhook_enabled = False
@@ -367,6 +369,7 @@ async def main():
         traffic_monitoring_scheduler.set_bot(bot)
         daily_subscription_service.set_bot(bot)
         premium_traffic_service.set_bot(bot)
+        referral_connection_service.set_bot(bot)
         telegram_notifier.set_bot(bot)
 
         # Хранилище ошибок: пишет события ДО попытки доставки в Telegram,
@@ -770,6 +773,17 @@ async def main():
                 stage.skip('Учёт премиум-трафика отключен настройками')
 
         async with timeline.stage(
+            'Бонус за подключение рефералов',
+            '🤝',
+            success_message='Проверка подключений рефералов запущена',
+        ) as stage:
+            if referral_connection_service.is_enabled():
+                referral_connection_task = asyncio.create_task(referral_connection_service.start_monitoring())
+                stage.log(f'Интервал проверки: {referral_connection_service.get_check_interval_seconds()} с')
+            else:
+                stage.skip('Бонус за подключение рефералов отключён настройками')
+
+        async with timeline.stage(
             'Суточные подписки',
             '💳',
             success_message='Сервис суточных подписок запущен',
@@ -939,6 +953,16 @@ async def main():
                                 daily_subscription_service.start_traffic_reset_monitoring()
                             )
 
+                if referral_connection_task and referral_connection_task.done():
+                    exception = referral_connection_task.exception()
+                    if exception:
+                        logger.error('Проверка подключений рефералов завершилась с ошибкой', error=exception)
+                        if referral_connection_service.is_enabled():
+                            logger.info('🔄 Перезапуск проверки подключений рефералов...')
+                            referral_connection_task = asyncio.create_task(
+                                referral_connection_service.start_monitoring()
+                            )
+
                 # Не завязываемся на auto_verification_active: он защёлкивал
                 # результат ПЕРВОЙ попытки. Если на старте ни один поддерживаемый
                 # провайдер не был включён, start() выходил не создав задачу, и
@@ -1043,6 +1067,15 @@ async def main():
             premium_traffic_task.cancel()
             try:
                 await premium_traffic_task
+            except asyncio.CancelledError:
+                pass
+
+        if referral_connection_task and not referral_connection_task.done():
+            logger.info('ℹ️ Остановка проверки подключений рефералов...')
+            await referral_connection_service.stop()
+            referral_connection_task.cancel()
+            try:
+                await referral_connection_task
             except asyncio.CancelledError:
                 pass
 
