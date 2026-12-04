@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import structlog
 from sqlalchemy import and_, exists, or_, select
@@ -829,22 +829,85 @@ async def register_first_purchase_after_purchase(
 
         # Устройства, уже принёсшие награду за покупку, — часть антифрода бонуса
         # за подключение: тот же девайс под новым аккаунтом не должен принести
-        # ещё и +3. Запись идёт отдельным best-effort шагом и ничего не меняет в
-        # самой награде.
-        try:
-            await record_first_purchase_reward_devices(result)
-        except Exception as error:
-            logger.warning(
-                'Failed to record first purchase reward devices',
-                referee_id=referee_id,
-                referrer_id=result.referrer_id,
-                error=str(error),
-            )
+        # ещё и +3. Запись идёт отдельной задачей: панель не имеет права
+        # задерживать завершение покупки, а сбой панели не должен оставить
+        # устройство незащищённым навсегда.
+        _schedule_first_purchase_device_recording(result)
     return result
 
 
 #: Панель не должна задерживать завершение покупки дольше этого.
 _FIRST_PURCHASE_HWID_TIMEOUT_SECONDS = 5.0
+
+#: Сколько раз пробуем записать HWID, прежде чем оставить попытки.
+_FIRST_PURCHASE_HWID_ATTEMPTS = 4
+
+#: Базовая пауза между попытками; растёт линейно.
+_FIRST_PURCHASE_HWID_RETRY_DELAY_SECONDS = 30.0
+
+#: Живые фоновые задачи записи устройств. Ссылки держим, иначе сборщик мусора
+#: может убить задачу до завершения.
+_first_purchase_device_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_first_purchase_device_recording(result: FirstPurchaseResult) -> None:
+    """Поставить запись HWID в фон, не задерживая путь покупки.
+
+    Панель может отвечать секундами или быть недоступна; награда +10/+10 к
+    этому моменту уже закоммичена, и её выдача не должна зависеть от
+    доступности панели.
+    """
+    if result.status != 'rewarded' or result.referee_id is None or result.referrer_id is None:
+        return
+
+    try:
+        task = asyncio.create_task(_record_first_purchase_devices_with_retries(result))
+    except RuntimeError:
+        # Нет запущенного цикла событий (синхронный вызов, CLI, тест) —
+        # записать некому; защита HWID здесь недоступна, но покупка цела.
+        logger.debug(
+            'No running event loop, skipping first purchase device recording',
+            referee_id=result.referee_id,
+            referrer_id=result.referrer_id,
+        )
+        return
+    _first_purchase_device_tasks.add(task)
+    task.add_done_callback(_first_purchase_device_tasks.discard)
+
+
+async def _record_first_purchase_devices_with_retries(result: FirstPurchaseResult) -> None:
+    """Записать устройства с повторами: сбой панели не должен терять защиту."""
+    for attempt in range(1, _FIRST_PURCHASE_HWID_ATTEMPTS + 1):
+        try:
+            created = await record_first_purchase_reward_devices(result)
+        except Exception as error:
+            created = 0
+            logger.warning(
+                'Failed to record first purchase reward devices',
+                referee_id=result.referee_id,
+                referrer_id=result.referrer_id,
+                attempt=attempt,
+                error=str(error),
+            )
+        else:
+            if created:
+                logger.info(
+                    'First purchase reward devices recorded',
+                    referee_id=result.referee_id,
+                    referrer_id=result.referrer_id,
+                    devices=created,
+                )
+                return
+
+        if attempt < _FIRST_PURCHASE_HWID_ATTEMPTS:
+            await asyncio.sleep(_FIRST_PURCHASE_HWID_RETRY_DELAY_SECONDS * attempt)
+
+    logger.warning(
+        'Giving up on first purchase reward device recording',
+        referee_id=result.referee_id,
+        referrer_id=result.referrer_id,
+        attempts=_FIRST_PURCHASE_HWID_ATTEMPTS,
+    )
 
 
 async def record_first_purchase_reward_devices(result: FirstPurchaseResult) -> int:
@@ -891,12 +954,14 @@ async def record_first_purchase_reward_devices(result: FirstPurchaseResult) -> i
 
     from app.services.remnawave_service import RemnaWaveService
 
-    try:
+    async def _fetch() -> set[str]:
         async with RemnaWaveService().get_api_client() as api:
-            hwids = await asyncio.wait_for(
-                collect_panel_hwids(api, panel_user_ids),
-                timeout=_FIRST_PURCHASE_HWID_TIMEOUT_SECONDS,
-            )
+            return await collect_panel_hwids(api, panel_user_ids)
+
+    try:
+        # Таймаут охватывает и открытие клиента: сеть может «залипнуть» не
+        # только на самом запросе устройств, но и на создании сессии.
+        hwids = await asyncio.wait_for(_fetch(), timeout=_FIRST_PURCHASE_HWID_TIMEOUT_SECONDS)
     except Exception as error:
         logger.debug(
             'First purchase reward devices skipped: panel unavailable',

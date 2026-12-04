@@ -73,6 +73,7 @@ from app.database.models import (
 from app.external.remnawave_api import RemnaWaveAPI
 from app.services.panel_sync import patch_panel_account
 from app.services.referral_reward_service import (
+    REASON_CONNECTION_BONUS,
     REASON_FIRST_PURCHASE_REGISTERED,
     REASON_REGISTRATION_DAYS_ONLY,
 )
@@ -919,6 +920,32 @@ async def execute_merge(
             )
         )
     )
+    # 8-conn. Коллизия события бонуса за подключение.
+    #
+    # Если у primary уже есть событие в роли приглашённого, его терминальный
+    # статус важнее: событие secondary будет удалено ниже. Удалять только
+    # событие нельзя — парная строка ledger (`referral_connection_bonus`)
+    # переносится на primary общим кодом ниже, и тогда на одну пару остаются
+    # ДВЕ награды без второго события. Скользящее окно 15 дней считает ledger,
+    # а не события, поэтому такая пара съедала бы лимит дважды.
+    #
+    # Поэтому убираем награду secondary целиком до общего переноса: событие и
+    # ledger-строку. Уже выданные пригласившему дни не откатываются — их не
+    # вернуть корректно, — но в лимит они больше не попадают.
+    primary_has_connection_event = (
+        await db.execute(
+            select(ReferralConnectionEvent.id).where(ReferralConnectionEvent.referee_id == primary.id).limit(1)
+        )
+    ).scalar_one_or_none()
+    if primary_has_connection_event is not None:
+        await db.execute(
+            delete(ReferralEarning).where(
+                ReferralEarning.referral_id == secondary.id,
+                ReferralEarning.reason == REASON_CONNECTION_BONUS,
+            )
+        )
+        await db.execute(delete(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id))
+
     # 8b. Переназначение оставшихся записей.
     # Частичные уникальные индексы (user_id, referral_id) WHERE reason=...:
     # uq_referral_earnings_registration_pending и
@@ -998,13 +1025,8 @@ async def execute_merge(
     )
 
     # (ii) referee_id события — UNIQUE(referee_id), одно решение на реферала.
-    # Если у primary событие уже есть, его терминальный статус и награда
-    # важнее: событие secondary удаляется целиком, а не перезаписывает чужое.
-    primary_connection_event = await db.execute(
-        select(ReferralConnectionEvent.id).where(ReferralConnectionEvent.referee_id == primary.id).limit(1)
-    )
-    if primary_connection_event.scalar_one_or_none() is not None:
-        await db.execute(delete(ReferralConnectionEvent).where(ReferralConnectionEvent.referee_id == secondary.id))
+    # Коллизия уже разобрана в 8-conn вместе с парной ledger-строкой, поэтому
+    # здесь остаётся только перенос оставшегося события.
     await db.execute(
         update(ReferralConnectionEvent)
         .where(ReferralConnectionEvent.referee_id == secondary.id)

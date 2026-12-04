@@ -134,11 +134,14 @@ def _connection_bonus_block(connection_bonus: ConnectionBonusStatus | None) -> s
     if connection_bonus.can_earn:
         # Слот свободен: следующее подключение принесёт дни сразу, и обещать
         # дату не нужно — её нет.
-        lines.append(f'  Следующая награда: +{bonus_days} сразу после подключения друга')
+        lines.append(
+            f'  Следующая награда: +{bonus_days} при первом подключении друга\n     (если устройство не совпадёт с вашим)'
+        )
     else:
         slot_date = format_local_datetime(next_slot_at, '%d.%m.%Y') if next_slot_at is not None else None
         if slot_date:
-            lines.append(f'  Следующая награда: +{bonus_days}, доступна с {slot_date}')
+            # Одна строка вместо двух: «следующая награда доступна с» и «лимит
+            # исчерпан до» говорят одно и то же и дублируют друг друга.
             lines.append(f'  Лимит исчерпан: новые подключения не приносят дни до {slot_date}.')
         else:
             lines.append('  Лимит исчерпан: новые подключения не приносят дни.')

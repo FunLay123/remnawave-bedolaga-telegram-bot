@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.services.payment.lava as lava_module
 from app.config import settings
 from app.database.models import (
+    AdvertisingCampaign,
+    AdvertisingCampaignRegistration,
     Base,
     ReferralConnectionEvent,
     ReferralEarning,
@@ -282,6 +284,31 @@ async def test_campaign_anchor_is_not_referred(monkeypatch, tmp_path):
         await _seed_pair(maker, campaign_id=5)
         service = _service(maker, {200: (datetime.now(UTC), ['referee-device'])})
 
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'not_referred'
+        assert await _events(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_campaign_registration_after_anchor_is_not_referred(monkeypatch, tmp_path):
+    """Кампания появляется ПОЗЖЕ якоря — так происходит в реальном потоке.
+
+    Бот и кабинет вызывают реферальную регистрацию раньше бонуса кампании,
+    поэтому ``anchor.campaign_id`` остаётся NULL. Исключение обязано смотреть на
+    фактическую запись кампании на момент решения, иначе кампанийный реферал
+    получает +3.
+    """
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        async with maker() as db:
+            db.add(AdvertisingCampaign(id=7, name='C', start_parameter='c7', bonus_type='balance'))
+            await db.flush()
+            db.add(AdvertisingCampaignRegistration(campaign_id=7, user_id=2, bonus_type='balance'))
+            await db.commit()
+
+        service = _service(maker, {200: (datetime.now(UTC), ['referee-device'])})
         result = await service.process_first_connection(2, source='webhook')
 
         assert result.status == 'not_referred'

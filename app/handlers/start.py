@@ -1,7 +1,7 @@
 import asyncio
 import html
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -98,23 +98,14 @@ _registration_access_service = RegistrationAccessService(invite_validator=_regis
 
 
 def _within_retroactive_referral_window(user: User, *, now: datetime | None = None) -> bool:
-    """Разрешить позднюю привязку только для гонки создания аккаунта Mini App.
+    """Backward-compatible alias: см. ``app.utils.referral_window``.
 
-    /start по реферальной ссылке может прийти уже после того, как веб-приложение
-    создало строку пользователя, — только в этом случае пригласившего ещё можно
-    записать. Обычное нажатие ссылки старым аккаунтом привязки не даёт: окно
-    отсчитывается от ``created_at`` и ограничено первыми минутами жизни строки.
+    ``now`` по умолчанию берётся из модульного ``datetime`` этого файла, чтобы
+    существующие тесты могли подменять часы подменой ``start.datetime``.
     """
-    created_at = getattr(user, 'created_at', None)
-    if created_at is None:
-        return False
-    moment = now or datetime.now(UTC)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=UTC)
-    age = moment - created_at
-    return timedelta(0) <= age <= timedelta(minutes=settings.REFERRAL_RETROACTIVE_WINDOW_MINUTES)
+    from app.utils.referral_window import within_retroactive_referral_window
+
+    return within_retroactive_referral_window(user, now=now or datetime.now(UTC))
 
 
 def _registration_invite_payload(data: dict[str, Any], start_parameter: str | None = None) -> str | None:

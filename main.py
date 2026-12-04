@@ -972,10 +972,17 @@ async def main():
                     ):
                         logger.info('🔄 Перезапуск проверки подключений рефералов...')
                         referral_connection_task = asyncio.create_task(referral_connection_service.start_monitoring())
-                    else:
-                        # Disabled at runtime: keep the finished task reference
-                        # from logging the same outcome every second.
+                    elif not referral_connection_service.is_enabled():
+                        # Выключено на ходу: забываем завершённую задачу, чтобы не
+                        # логировать её исход каждую секунду.
                         referral_connection_task = None
+                elif referral_connection_task is None and not killer.exit:
+                    # Бонус включили уже после старта (или выключили и включили
+                    # снова): ссылки на задачу нет, сторож обязан её поднять,
+                    # иначе поллинг не вернётся до перезапуска бота.
+                    if referral_connection_service.is_enabled():
+                        logger.info('🔄 Запуск проверки подключений рефералов после включения настройки...')
+                        referral_connection_task = asyncio.create_task(referral_connection_service.start_monitoring())
 
                 # Не завязываемся на auto_verification_active: он защёлкивал
                 # результат ПЕРВОЙ попытки. Если на старте ни один поддерживаемый

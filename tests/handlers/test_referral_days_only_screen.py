@@ -334,7 +334,6 @@ def test_connection_bonus_at_cap_shows_next_slot_date(monkeypatch):
     assert '15 из 15' in text
     assert '15.01.2027' in text
     assert 'Лимит исчерпан' in text
-    assert 'не приносят дни до 15.01.2027' in text
 
 
 def test_connection_bonus_absent_when_service_disabled(monkeypatch):

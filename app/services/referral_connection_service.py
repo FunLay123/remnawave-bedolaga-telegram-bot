@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
+from app.database.crud.referral import get_user_campaign_id
 from app.database.crud.subscription import add_reward_days
 from app.database.database import AsyncSessionLocal
 from app.database.models import (
@@ -277,8 +278,13 @@ class ReferralConnectionService:
             referrer_id = int(referee.referred_by_id)
 
             # Якорь регистрации — единственное доказательство, что пара пришла
-            # из реферальной ссылки, а не из рекламной кампании или админской
-            # привязки. Кампанийные регистрации бонус не получают.
+            # из реферальной ссылки, а не из админской привязки. Кампанийные
+            # регистрации бонус не получают, но ``anchor.campaign_id`` для этого
+            # не годится: якорь пишется в момент регистрации, а запись кампании
+            # появляется ПОЗЖЕ (бот и кабинет вызывают бонус кампании после
+            # реферальной регистрации, а партнёрская кампания — ещё и через
+            # отдельный сервис). Поэтому спрашиваем факт кампании на момент
+            # решения, а не снимок в якоре.
             anchor_result = await db.execute(
                 select(ReferralEarning)
                 .where(
@@ -290,6 +296,14 @@ class ReferralConnectionService:
             )
             anchor = anchor_result.scalar_one_or_none()
             if anchor is None or anchor.campaign_id is not None:
+                return ConnectionResult(
+                    status='not_referred',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+            campaign_id = await get_user_campaign_id(db, referee_id)
+            if campaign_id is not None:
                 return ConnectionResult(
                     status='not_referred',
                     referrer_id=referrer_id,
@@ -333,7 +347,10 @@ class ReferralConnectionService:
                     referee_id=referee_id,
                 )
 
-            if first_connected_at < anchor_created_at:
+            # Допуск на расхождение часов: firstConnectedAt приходит от панели,
+            # anchor.created_at — от БД. Пара секунд разницы не должна навсегда
+            # закрывать пару как «подключился до регистрации».
+            if first_connected_at < anchor_created_at - timedelta(minutes=1):
                 return await self._record_terminal(
                     db,
                     referrer_id=referrer_id,
@@ -443,6 +460,13 @@ class ReferralConnectionService:
                 )
             )
             granted_days = int(granted_result.scalar_one() or 0)
+            # Награда выдаётся полными днями, а не «сколько осталось до потолка»:
+            # недоделанный бонус выглядел бы в подписке случайным числом, а
+            # обещание на экране — обманом. Поэтому решение бинарное: пока
+            # лимит не исчерпан, платим полные дни; если сумма уже достигла
+            # потолка — закрываем пару. При дефолтных 3/15 сумма упирается ровно
+            # в 15; при некратной настройке (например 4/15) последняя награда
+            # может перешагнуть потолок на остаток — это принятое поведение.
             if granted_days >= cap_days:
                 return await self._record_terminal(
                     db,
@@ -696,8 +720,20 @@ class ReferralConnectionService:
                 return 0
 
         processed = 0
-        for _anchor_id, referee_id in page:
-            result = await self.process_first_connection(referee_id, source='poll', bot=bot)
+        for anchor_id, referee_id in page:
+            # Один сбойный кандидат не должен останавливать страницу: курсор
+            # сдвигается только после цикла, и исключение наружу означало бы,
+            # что та же страница повторяется вечно, а более новые кандидаты за
+            # ней не проверяются никогда.
+            try:
+                result = await self.process_first_connection(referee_id, source='poll', bot=bot)
+            except Exception:
+                logger.exception(
+                    'Referral connection candidate failed, continuing the page',
+                    referee_id=referee_id,
+                    anchor_id=anchor_id,
+                )
+                continue
             if result.status != 'pending':
                 processed += 1
         self._pending_cursor = page[-1][0]

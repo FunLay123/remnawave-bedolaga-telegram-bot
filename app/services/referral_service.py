@@ -244,9 +244,9 @@ async def attach_referrer_if_missing(
         # сам ключ и есть доказательство гонки. Поэтому просроченный явный код
         # не обрывает привязку: он просто перестаёт быть кандидатом, и дальше
         # решает Redis.
-        from app.handlers.start import _within_retroactive_referral_window
+        from app.utils.referral_window import within_retroactive_referral_window
 
-        if _within_retroactive_referral_window(user):
+        if within_retroactive_referral_window(user):
             try:
                 referrer = await _resolve_by_code(db, referral_code)
             except Exception as exc:

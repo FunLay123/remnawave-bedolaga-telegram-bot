@@ -12,10 +12,13 @@ from sqlalchemy import select
 from app.database.models import (
     Base,
     ReferralConnectionEvent,
+    ReferralEarning,
     ReferralRewardDevice,
+    ReferralRewardType,
     User,
 )
 from app.services.account_merge_service import execute_merge
+from app.services.referral_reward_service import REASON_CONNECTION_BONUS
 from tests.fixtures.sqlite_memory import memory_session
 
 
@@ -112,6 +115,62 @@ async def test_event_collision_keeps_primary_terminal_state(monkeypatch):
         assert len(events) == 1
         assert events[0].referee_id == 1
         assert events[0].status == 'rewarded'
+
+
+async def test_event_collision_also_removes_duplicate_ledger_row(monkeypatch):
+    """Коллизия события не оставляет вторую награду: окно 15 дней считает ledger.
+
+    Раньше событие secondary удалялось, а его строка ``referral_connection_bonus``
+    переносилась на primary — на одну пару оставались две награды без второго
+    события, и лимит съедался дважды.
+    """
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1), _user(2, referred_by_id=4), _user(4)])
+        await db.flush()
+        db.add_all(
+            [
+                ReferralConnectionEvent(referrer_id=4, referee_id=1, status='rewarded', days_granted=3),
+                ReferralEarning(
+                    user_id=4,
+                    referral_id=1,
+                    amount_kopeks=0,
+                    reason=REASON_CONNECTION_BONUS,
+                    reward_type=ReferralRewardType.DAYS.value,
+                    level=1,
+                    days_granted=3,
+                ),
+                ReferralConnectionEvent(referrer_id=4, referee_id=2, status='rewarded', days_granted=3),
+                ReferralEarning(
+                    user_id=4,
+                    referral_id=2,
+                    amount_kopeks=0,
+                    reason=REASON_CONNECTION_BONUS,
+                    reward_type=ReferralRewardType.DAYS.value,
+                    level=1,
+                    days_granted=3,
+                ),
+            ]
+        )
+        await db.commit()
+
+        await _merge(db, 1, 2)
+
+        events = await _events(db)
+        assert len(events) == 1
+        assert events[0].referee_id == 1
+
+        earnings = list(
+            (
+                await db.execute(
+                    select(ReferralEarning).where(ReferralEarning.reason == REASON_CONNECTION_BONUS)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(earnings) == 1
+        assert earnings[0].referral_id == 1
+        assert sum(row.days_granted for row in earnings) == 3
 
 
 async def test_device_collision_keeps_primary_rows_and_transfers_the_rest(monkeypatch):
