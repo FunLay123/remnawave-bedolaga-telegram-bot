@@ -45,20 +45,6 @@ from app.utils.panel_identity import collect_panel_user_ids
 logger = structlog.get_logger(__name__)
 
 
-#: Терминальные исходы, которые означают «пара закрыта навсегда».
-TERMINAL_STATUSES = frozenset(
-    {
-        'rewarded',
-        'hwid_match',
-        'no_hwid',
-        'cap_reached',
-        'no_target',
-        'expired',
-        'not_new',
-    }
-)
-
-
 @dataclass(frozen=True, slots=True)
 class ConnectionResult:
     """Итог обработки первого подключения."""
@@ -98,6 +84,10 @@ class ReferralConnectionService:
         self._bot: Any | None = None
         self._running = False
         self._wake_event = asyncio.Event()
+        # Keyset cursor по ``ReferralEarning.id``: старые «ещё не подключились»
+        # не должны вечно занимать первые строки LIMIT'а и скрывать свежие
+        # подключения. Живёт между проходами; 0 — начать с самого старого.
+        self._pending_cursor: int = 0
 
     # ------------------------------------------------------------ lifecycle
 
@@ -643,34 +633,59 @@ class ReferralConnectionService:
 
     # ----------------------------------------------------------- pending scan
 
+    async def _pending_page(
+        self,
+        db: AsyncSession,
+        *,
+        after_id: int,
+        limit: int,
+    ) -> list[tuple[int, int]]:
+        """Одна страница кандидатов после ``after_id`` в порядке возрастания id."""
+        result = await db.execute(
+            select(ReferralEarning.id, ReferralEarning.referral_id)
+            .join(User, User.id == ReferralEarning.referral_id)
+            .where(
+                ReferralEarning.reason == REASON_REGISTRATION_DAYS_ONLY,
+                ReferralEarning.campaign_id.is_(None),
+                ReferralEarning.id > after_id,
+                ~exists(
+                    select(ReferralConnectionEvent.id).where(
+                        ReferralConnectionEvent.referee_id == ReferralEarning.referral_id
+                    )
+                ),
+            )
+            .order_by(ReferralEarning.id.asc())
+            .limit(limit)
+        )
+        return [(int(anchor_id), int(referee_id)) for anchor_id, referee_id in result.all()]
+
     async def run_pending_check(self, *, limit: int = 100, bot: Any = None) -> int:
-        """Наградить подключившихся, чей вебхук потерялся. Возвращает число закрытых."""
+        """Наградить подключившихся, чей вебхук потерялся. Возвращает число закрытых.
+
+        Страницы идут по возрастанию ``ReferralEarning.id`` от сохранённого
+        курсора. «Ещё не подключился» — не терминальный статус: без курсора
+        сотня таких строк навсегда занимала бы начало выборки, и реферал,
+        подключившийся позже, никогда бы не проверялся. Дойдя до конца,
+        курсор сбрасывается и следующий проход снова начинает с самого старого.
+        """
         if not self.is_enabled():
             return 0
 
         async with self._session_factory() as db:
-            candidate_result = await db.execute(
-                select(ReferralEarning.referral_id)
-                .join(User, User.id == ReferralEarning.referral_id)
-                .where(
-                    ReferralEarning.reason == REASON_REGISTRATION_DAYS_ONLY,
-                    ReferralEarning.campaign_id.is_(None),
-                    ~exists(
-                        select(ReferralConnectionEvent.id).where(
-                            ReferralConnectionEvent.referee_id == ReferralEarning.referral_id
-                        )
-                    ),
-                )
-                .order_by(ReferralEarning.created_at.asc(), ReferralEarning.id.asc())
-                .limit(limit)
-            )
-            referee_ids = list(candidate_result.scalars().all())
+            page = await self._pending_page(db, after_id=self._pending_cursor, limit=limit)
+            if not page and self._pending_cursor != 0:
+                self._pending_cursor = 0
+                page = await self._pending_page(db, after_id=0, limit=limit)
+            if not page:
+                self._pending_cursor = 0
+                return 0
 
         processed = 0
-        for referee_id in referee_ids:
+        for _anchor_id, referee_id in page:
             result = await self.process_first_connection(referee_id, source='poll', bot=bot)
             if result.status != 'pending':
                 processed += 1
+        self._pending_cursor = page[-1][0]
 
         if processed:
             logger.info('Referral connection pending check finished', processed=processed)

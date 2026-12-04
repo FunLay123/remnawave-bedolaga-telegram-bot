@@ -22,7 +22,7 @@ from app.database.models import (
     SubscriptionStatus,
     User,
 )
-from app.services.referral_connection_service import ReferralConnectionService
+from app.services.referral_connection_service import ConnectionResult, ReferralConnectionService
 from app.services.referral_reward_service import REASON_REGISTRATION_DAYS_ONLY
 from tests.fixtures.sqlite_memory import ensure_real_aiosqlite
 
@@ -303,3 +303,81 @@ async def test_start_monitoring_runs_check_before_first_sleep(monkeypatch, tmp_p
         await asyncio.wait_for(service.start_monitoring(), timeout=2)
 
         assert calls
+
+
+@pytest.mark.asyncio
+async def test_rotating_cursor_reaches_newer_connected_referral(monkeypatch, tmp_path):
+    """A page full of old pending rows must not hide a newer connected referral."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        async with maker() as db:
+            db.add_all(
+                [
+                    _user(1, remnawave_id=100),
+                    _sub(11, 1),
+                    # Three old referrals without panel users stay `pending`.
+                    _user(2, 1),
+                    _user(3, 1),
+                    _user(4, 1),
+                    # The newer connected referral is inserted last, so its
+                    # anchor id is beyond the first `limit` rows.
+                    _user(5, 1, remnawave_id=500),
+                ]
+            )
+            await db.flush()
+            db.add_all(
+                [
+                    _anchor(1, 2, created_at=connected - timedelta(days=5)),
+                    _anchor(1, 3, created_at=connected - timedelta(days=4)),
+                    _anchor(1, 4, created_at=connected - timedelta(days=3)),
+                ]
+            )
+            await db.flush()
+            db.add(_anchor(1, 5, created_at=connected - timedelta(days=2)))
+            await db.commit()
+
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 500: (connected, ['new-referee-device'])},
+        )
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        for _ in range(5):
+            await service.run_pending_check(limit=2)
+            events = await _events(maker)
+            if any(event.referee_id == 5 and event.status == 'rewarded' for event in events):
+                break
+
+        events = await _events(maker)
+        assert [(event.referee_id, event.status) for event in events] == [(5, 'rewarded')]
+        assert service._pending_cursor != 0
+
+
+@pytest.mark.asyncio
+async def test_pending_cursor_wraps_after_the_last_page(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1, remnawave_id=100), _sub(11, 1), _user(2, 1), _user(3, 1)])
+            await db.flush()
+            db.add_all([_anchor(1, 2), _anchor(1, 3)])
+            await db.commit()
+
+        service = _service(maker, {})
+        calls: list[int] = []
+
+        async def fake_process(referee_id: int, *, source: str, bot=None):
+            calls.append(referee_id)
+            return ConnectionResult(status='pending', referee_id=referee_id)
+
+        monkeypatch.setattr(service, 'process_first_connection', fake_process)
+
+        await service.run_pending_check(limit=1)
+        await service.run_pending_check(limit=1)
+        second_cursor = service._pending_cursor
+        await service.run_pending_check(limit=1)
+
+        assert calls == [2, 3, 2]
+        assert second_cursor != 0
+        assert service._pending_cursor == 1
