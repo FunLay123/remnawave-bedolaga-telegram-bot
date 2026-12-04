@@ -51,6 +51,7 @@ from app.services.web_api_token_service import ensure_default_web_api_token
 from app.utils.log_handlers import ExcludePaymentFilter, LevelFilterHandler
 from app.utils.payment_logger import configure_payment_logger
 from app.utils.startup_timeline import StartupTimeline
+from app.utils.task_lifecycle import finished_task_outcome, should_restart_task
 from app.webapi.server import WebAPIServer
 from app.webserver.unified_app import create_unified_app
 
@@ -954,14 +955,23 @@ async def main():
                             )
 
                 if referral_connection_task and referral_connection_task.done():
-                    exception = referral_connection_task.exception()
-                    if exception:
-                        logger.error('Проверка подключений рефералов завершилась с ошибкой', error=exception)
-                        if referral_connection_service.is_enabled():
-                            logger.info('🔄 Перезапуск проверки подключений рефералов...')
-                            referral_connection_task = asyncio.create_task(
-                                referral_connection_service.start_monitoring()
+                    outcome = finished_task_outcome(referral_connection_task)
+                    if outcome is not None:
+                        if outcome.cancelled:
+                            logger.warning('Проверка подключений рефералов была отменена')
+                        elif outcome.error is not None:
+                            logger.error(
+                                'Проверка подключений рефералов завершилась с ошибкой',
+                                error=outcome.error,
                             )
+                        else:
+                            logger.warning('Проверка подключений рефералов завершилась без ошибки')
+                    if should_restart_task(
+                        referral_connection_task,
+                        enabled=referral_connection_service.is_enabled(),
+                    ):
+                        logger.info('🔄 Перезапуск проверки подключений рефералов...')
+                        referral_connection_task = asyncio.create_task(referral_connection_service.start_monitoring())
 
                 # Не завязываемся на auto_verification_active: он защёлкивал
                 # результат ПЕРВОЙ попытки. Если на старте ни один поддерживаемый
