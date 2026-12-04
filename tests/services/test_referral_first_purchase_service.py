@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -969,6 +970,50 @@ async def test_reward_devices_skipped_when_panel_is_unavailable(monkeypatch):
             raise RuntimeError('panel is down')
 
         monkeypatch.setattr(remnawave_module, 'RemnaWaveService', broken_service)
+
+        from app.services.referral_purchase_service import (
+            FirstPurchaseResult,
+            record_first_purchase_reward_devices,
+        )
+
+        created = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1)
+        )
+
+        assert created == 0
+
+
+class _SlowDevicePanelApi:
+    async def get_user_devices_all(self, panel_user_id: int) -> dict[str, list[dict[str, str]]]:
+        await asyncio.sleep(1)
+        return {'devices': []}
+
+
+@pytest.mark.asyncio
+async def test_reward_devices_panel_lookup_is_bounded(monkeypatch):
+    """Медленная панель не должна задерживать покупку дольше явного таймаута."""
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1), _user(2, referred_by_id=1)])
+        await db.commit()
+        async with db.begin():
+            referee = await db.get(User, 2)
+            referee.remnawave_id = 200
+
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        import app.database.database as database_module
+        import app.services.remnawave_service as remnawave_module
+
+        maker = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+        monkeypatch.setattr(database_module, 'AsyncSessionLocal', maker)
+        monkeypatch.setattr(
+            remnawave_module,
+            'RemnaWaveService',
+            lambda: SimpleNamespace(get_api_client=lambda: _DevicePanelClient(_SlowDevicePanelApi())),
+        )
+        monkeypatch.setattr(purchase_module, '_FIRST_PURCHASE_HWID_TIMEOUT_SECONDS', 0.01)
 
         from app.services.referral_purchase_service import (
             FirstPurchaseResult,

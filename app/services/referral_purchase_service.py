@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
@@ -842,6 +843,10 @@ async def register_first_purchase_after_purchase(
     return result
 
 
+#: Панель не должна задерживать завершение покупки дольше этого.
+_FIRST_PURCHASE_HWID_TIMEOUT_SECONDS = 5.0
+
+
 async def record_first_purchase_reward_devices(result: FirstPurchaseResult) -> int:
     """Записать HWID реферала как устройства, уже принёсшие награду за покупку.
 
@@ -888,7 +893,10 @@ async def record_first_purchase_reward_devices(result: FirstPurchaseResult) -> i
 
     try:
         async with RemnaWaveService().get_api_client() as api:
-            hwids = await collect_panel_hwids(api, panel_user_ids)
+            hwids = await asyncio.wait_for(
+                collect_panel_hwids(api, panel_user_ids),
+                timeout=_FIRST_PURCHASE_HWID_TIMEOUT_SECONDS,
+            )
     except Exception as error:
         logger.debug(
             'First purchase reward devices skipped: panel unavailable',
