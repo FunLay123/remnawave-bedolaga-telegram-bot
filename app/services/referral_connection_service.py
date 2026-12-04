@@ -45,6 +45,27 @@ from app.utils.panel_identity import collect_panel_user_ids
 logger = structlog.get_logger(__name__)
 
 
+def extract_device_hwid(device: Any) -> str | None:
+    """HWID из элемента ответа панели ``get_user_devices_all``.
+
+    Панель разных версий называет поле по-разному, поэтому смотрим три ключа.
+    """
+    hwid = device.get('hwid') or device.get('deviceId') or device.get('id')
+    return str(hwid) if hwid else None
+
+
+async def collect_panel_hwids(api: Any, panel_user_ids: list[int]) -> set[str]:
+    """Все HWID, привязанные к панельным аккаунтам пользователя."""
+    hwids: set[str] = set()
+    for panel_user_id in panel_user_ids:
+        response = await api.get_user_devices_all(panel_user_id)
+        for device in (response or {}).get('devices', []) or []:
+            hwid = extract_device_hwid(device)
+            if hwid:
+                hwids.add(hwid)
+    return hwids
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectionResult:
     """Итог обработки первого подключения."""
@@ -148,20 +169,14 @@ class ReferralConnectionService:
             return None, set()
 
         first_connected_at: datetime | None = None
-        hwids: set[str] = set()
         async with self._panel_client() as api:
+            hwids = await collect_panel_hwids(api, panel_user_ids)
             for panel_user_id in panel_user_ids:
                 panel_user = await api.get_user_by_id(panel_user_id)
                 if panel_user is not None:
                     connected_at = getattr(panel_user, 'first_connected_at', None)
                     if connected_at is not None and (first_connected_at is None or connected_at < first_connected_at):
                         first_connected_at = connected_at
-
-                response = await api.get_user_devices_all(panel_user_id)
-                for device in (response or {}).get('devices', []) or []:
-                    hwid = device.get('hwid') or device.get('deviceId') or device.get('id')
-                    if hwid:
-                        hwids.add(str(hwid))
         return first_connected_at, hwids
 
     # ------------------------------------------------------------- helpers

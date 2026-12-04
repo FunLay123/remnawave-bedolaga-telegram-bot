@@ -840,3 +840,143 @@ async def test_lock_referrer_target_selects_in_one_query(monkeypatch):
         assert len(subscription_selects) == 1, subscription_selects
         assert chosen is not None
         assert chosen.id == 11
+
+
+# ---------------------------------------------------------------------------
+# HWID антифрод бонуса за подключение: награда за покупку оставляет свои
+# устройства в referral_reward_devices, чтобы тот же девайс не принёс ещё +3.
+# ---------------------------------------------------------------------------
+
+
+class _DevicePanelApi:
+    def __init__(self, devices: dict[int, list[str]]) -> None:
+        self._devices = devices
+
+    async def get_user_devices_all(self, panel_user_id: int) -> dict[str, list[dict[str, str]]]:
+        return {'devices': [{'hwid': hwid} for hwid in self._devices.get(panel_user_id, [])]}
+
+
+class _DevicePanelClient:
+    def __init__(self, api: _DevicePanelApi) -> None:
+        self._api = api
+
+    async def __aenter__(self) -> _DevicePanelApi:
+        return self._api
+
+    async def __aexit__(self, *args: object) -> bool:
+        return False
+
+
+def _patch_device_recording(monkeypatch, maker, devices: dict[int, list[str]]) -> None:
+    """Подменить сессию и панель для post-commit записи устройств."""
+    import app.database.database as database_module
+    import app.services.remnawave_service as remnawave_module
+
+    monkeypatch.setattr(database_module, 'AsyncSessionLocal', maker)
+    monkeypatch.setattr(
+        remnawave_module,
+        'RemnaWaveService',
+        lambda: SimpleNamespace(get_api_client=lambda: _DevicePanelClient(_DevicePanelApi(devices))),
+    )
+
+
+@pytest.mark.asyncio
+async def test_reward_devices_are_recorded_after_first_purchase(monkeypatch):
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all(
+            [
+                _user(1),
+                _user(2, referred_by_id=1),
+                _sub(10, 2),
+                _sub(11, 1),
+            ]
+        )
+        await db.commit()
+        async with db.begin():
+            referee = await db.get(User, 2)
+            referee.remnawave_id = 200
+
+        # Отдельный maker поверх той же БД: функция открывает свои сессии.
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        maker = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+        _patch_device_recording(monkeypatch, maker, {200: ['device-x']})
+
+        from app.services.referral_purchase_service import (
+            FirstPurchaseResult,
+            record_first_purchase_reward_devices,
+        )
+
+        created = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1, referee_days=10, referrer_days=10)
+        )
+
+        assert created == 1
+        from app.database.models import ReferralRewardDevice
+
+        rows = (await db.execute(select(ReferralRewardDevice))).scalars().all()
+        assert [(row.referrer_id, row.referee_id, row.hwid, row.source) for row in rows] == [
+            (1, 2, 'device-x', 'first_purchase')
+        ]
+
+        # Повторный вызов идемпотентен: дублей не появляется.
+        again = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1, referee_days=10, referrer_days=10)
+        )
+        assert again == 0
+        assert len((await db.execute(select(ReferralRewardDevice))).scalars().all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_reward_devices_skipped_for_non_rewarded_status(monkeypatch):
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1), _user(2, referred_by_id=1)])
+        await db.commit()
+
+        from app.services.referral_purchase_service import (
+            FirstPurchaseResult,
+            record_first_purchase_reward_devices,
+        )
+
+        created = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='registered', referee_id=2, referrer_id=1)
+        )
+
+        assert created == 0
+
+
+@pytest.mark.asyncio
+async def test_reward_devices_skipped_when_panel_is_unavailable(monkeypatch):
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1), _user(2, referred_by_id=1)])
+        await db.commit()
+
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        import app.database.database as database_module
+        import app.services.remnawave_service as remnawave_module
+
+        maker = async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)
+        monkeypatch.setattr(database_module, 'AsyncSessionLocal', maker)
+
+        def broken_service():
+            raise RuntimeError('panel is down')
+
+        monkeypatch.setattr(remnawave_module, 'RemnaWaveService', broken_service)
+
+        from app.services.referral_purchase_service import (
+            FirstPurchaseResult,
+            record_first_purchase_reward_devices,
+        )
+
+        created = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1)
+        )
+
+        assert created == 0

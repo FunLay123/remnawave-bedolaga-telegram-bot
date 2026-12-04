@@ -241,25 +241,26 @@ async def attach_referrer_if_missing(
         # может быть прислан кем угодно и когда угодно: применяем его только к
         # аккаунту, созданному минуту назад. Redis-путь ниже не ограничиваем —
         # /start пишет туда ключ лишь когда пользователя ещё не было, то есть
-        # сам ключ и есть доказательство гонки.
+        # сам ключ и есть доказательство гонки. Поэтому просроченный явный код
+        # не обрывает привязку: он просто перестаёт быть кандидатом, и дальше
+        # решает Redis.
         from app.handlers.start import _within_retroactive_referral_window
 
-        if not _within_retroactive_referral_window(user):
+        if _within_retroactive_referral_window(user):
+            try:
+                referrer = await _resolve_by_code(db, referral_code)
+            except Exception as exc:
+                logger.warning(
+                    'attach_referrer_if_missing: failed to resolve referral_code',
+                    referral_code=referral_code,
+                    source=source,
+                    error=str(exc),
+                )
+        else:
             logger.info(
                 'attach_referrer_if_missing: explicit code outside the retroactive window, skipped',
                 user_id=user.id,
                 source=source,
-            )
-            return None
-
-        try:
-            referrer = await _resolve_by_code(db, referral_code)
-        except Exception as exc:
-            logger.warning(
-                'attach_referrer_if_missing: failed to resolve referral_code',
-                referral_code=referral_code,
-                source=source,
-                error=str(exc),
             )
 
     if referrer is None and user.telegram_id is not None:

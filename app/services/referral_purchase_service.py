@@ -825,7 +825,116 @@ async def register_first_purchase_after_purchase(
                 error=str(error),
                 exc_info=True,
             )
+
+        # Устройства, уже принёсшие награду за покупку, — часть антифрода бонуса
+        # за подключение: тот же девайс под новым аккаунтом не должен принести
+        # ещё и +3. Запись идёт отдельным best-effort шагом и ничего не меняет в
+        # самой награде.
+        try:
+            await record_first_purchase_reward_devices(result)
+        except Exception as error:
+            logger.warning(
+                'Failed to record first purchase reward devices',
+                referee_id=referee_id,
+                referrer_id=result.referrer_id,
+                error=str(error),
+            )
     return result
+
+
+async def record_first_purchase_reward_devices(result: FirstPurchaseResult) -> int:
+    """Записать HWID реферала как устройства, уже принёсшие награду за покупку.
+
+    Антифрод бонуса за подключение ищет пересечение HWID нового реферала с
+    ``referral_reward_devices``, поэтому награда за первую покупку обязана
+    оставить там свои устройства. Иначе аккаунт, уже получивший +10, создаёт
+    второй аккаунт на том же девайсе и получает ещё +3.
+
+    Best-effort и аддитивно: вызывается только после коммита награды, пишет в
+    собственной сессии и никогда не поднимает исключение наружу. Панель может
+    быть недоступна, у реферала может не быть панельного аккаунта или устройств
+    — все эти случаи просто пропускаются.
+    """
+    from app.database.database import AsyncSessionLocal
+    from app.database.models import ReferralRewardDevice, User
+    from app.services.referral_connection_service import collect_panel_hwids
+    from app.utils.panel_identity import collect_panel_user_ids
+
+    if result.status != 'rewarded' or result.referee_id is None or result.referrer_id is None:
+        return 0
+    if not settings.is_referral_program_enabled() or not settings.is_referral_days_only_scheme():
+        return 0
+
+    referee_id = result.referee_id
+    referrer_id = result.referrer_id
+
+    async with AsyncSessionLocal() as db:
+        referee = (
+            await db.execute(
+                select(User)
+                .where(User.id == referee_id)
+                .options(selectinload(User.subscriptions))
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if referee is None:
+            return 0
+        panel_user_ids = collect_panel_user_ids(referee)
+
+    if not panel_user_ids:
+        return 0
+
+    from app.services.remnawave_service import RemnaWaveService
+
+    try:
+        async with RemnaWaveService().get_api_client() as api:
+            hwids = await collect_panel_hwids(api, panel_user_ids)
+    except Exception as error:
+        logger.debug(
+            'First purchase reward devices skipped: panel unavailable',
+            referee_id=referee_id,
+            referrer_id=referrer_id,
+            error=str(error),
+        )
+        return 0
+
+    if not hwids:
+        return 0
+
+    async with AsyncSessionLocal() as db:
+        existing = set(
+            (
+                await db.execute(
+                    select(ReferralRewardDevice.hwid).where(
+                        ReferralRewardDevice.referrer_id == referrer_id,
+                        ReferralRewardDevice.referee_id == referee_id,
+                        ReferralRewardDevice.source == 'first_purchase',
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        missing = sorted(hwids - existing)
+        if not missing:
+            return 0
+        for hwid in missing:
+            db.add(
+                ReferralRewardDevice(
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    hwid=hwid,
+                    source='first_purchase',
+                    rewarded=True,
+                )
+            )
+        try:
+            await db.commit()
+        except IntegrityError:
+            # Параллельный ретрай успел вставить те же строки — это не ошибка.
+            await db.rollback()
+            return 0
+    return len(missing)
 
 
 async def _post_commit_effects(

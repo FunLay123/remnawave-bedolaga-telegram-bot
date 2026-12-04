@@ -233,13 +233,16 @@ async def test_explicit_code_outside_retroactive_window_returns_none(db: AsyncMo
     """Явный код не привязывается к старому аккаунту.
 
     ``referral_code`` приходит из URL/тела запроса и может быть прислан когда
-    угодно; привязка разрешена только в окне гонки Mini App.
+    угодно; привязка по нему разрешена только в окне гонки Mini App. Redis
+    ``pending_referral`` при этом остаётся доступным — его проверяет отдельный
+    тест ниже.
     """
     user = _user(created_at=datetime.now(UTC) - timedelta(days=30))
     referrer = _referrer(user_id=200)
 
     with (
         patch('app.database.crud.user.get_user_by_referral_code', AsyncMock(return_value=referrer)) as resolve,
+        patch('app.services.referral_service.get_pending_referral', AsyncMock(return_value=None)),
         patch('app.services.referral_service.process_referral_registration', AsyncMock()) as fire,
     ):
         result = await attach_referrer_if_missing(db, user, referral_code='ABCD-EFGH', source='unit_test')
@@ -249,6 +252,37 @@ async def test_explicit_code_outside_retroactive_window_returns_none(db: AsyncMo
     resolve.assert_not_called(), 'код не должен даже резолвиться для аккаунта вне окна'
     fire.assert_not_called()
     db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stale_explicit_code_falls_through_to_redis_pending(db: AsyncMock) -> None:
+    """Просроченный явный код не должен блокировать Redis ``pending_referral``.
+
+    Оба источника могут прийти одновременно: Mini App присылает код из URL, а
+    /start уже успел записать ключ гонки. Если код вне окна, он просто перестаёт
+    быть кандидатом — привязка обязана пройти по Redis-ключу, который и есть
+    доказательство гонки.
+    """
+    user = _user(created_at=datetime.now(UTC) - timedelta(days=30))
+    referrer = _referrer(user_id=200)
+
+    with (
+        patch('app.database.crud.user.get_user_by_referral_code', AsyncMock()) as resolve,
+        patch(
+            'app.services.referral_service.get_pending_referral',
+            AsyncMock(return_value={'referrer_id': 200, 'referral_code': 'ABCD'}),
+        ),
+        patch('app.services.referral_service.get_user_by_id', AsyncMock(return_value=referrer)),
+        patch('app.services.referral_service.clear_pending_referral', AsyncMock()) as clear,
+        patch('app.services.referral_service.process_referral_registration', AsyncMock()) as fire,
+    ):
+        result = await attach_referrer_if_missing(db, user, referral_code='STALE-CODE', source='unit_test')
+
+    assert result == 200
+    assert user.referred_by_id == 200
+    resolve.assert_not_called(), 'просроченный явный код не должен резолвиться'
+    clear.assert_awaited_once_with(555)
+    fire.assert_awaited_once()
 
 
 @pytest.mark.asyncio

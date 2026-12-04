@@ -107,6 +107,46 @@ def test_upgrade_creates_tables_and_indexes_then_downgrade_drops_them() -> None:
         engine.dispose()
 
 
+def test_upgrade_adds_missing_indexes_to_a_partially_created_table() -> None:
+    """Таблица уже есть, индексов нет — миграция обязана их досоздать."""
+    engine = sa.create_engine('sqlite:///:memory:')
+    try:
+        with engine.begin() as conn:
+            _create_referenced_tables(conn)
+            # Схема без индексов: так выглядит оборванная попытка или ручное
+            # создание таблицы. UNIQUE на referee_id без индекса не работает.
+            conn.execute(
+                sa.text(
+                    f'CREATE TABLE {EVENTS} ('
+                    'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                    'referrer_id INTEGER NOT NULL, '
+                    'referee_id INTEGER NOT NULL, '
+                    'status VARCHAR(64) NOT NULL, '
+                    'matched_hwid VARCHAR(255), '
+                    "days_granted INTEGER NOT NULL DEFAULT '0', "
+                    'first_connected_at DATETIME, '
+                    'checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, '
+                    'created_at DATETIME DEFAULT CURRENT_TIMESTAMP)'
+                )
+            )
+
+        _run_upgrade(engine)
+
+        inspector = sa.inspect(engine)
+        assert {EVENTS, DEVICES} <= set(inspector.get_table_names())
+        for table, expected in EXPECTED_INDEXES.items():
+            actual = _index_names(inspector, table)
+            assert actual == expected, f'{table}: {actual}'
+
+        _run_downgrade(engine)
+
+        tables = set(sa.inspect(engine).get_table_names())
+        assert EVENTS not in tables
+        assert DEVICES not in tables
+    finally:
+        engine.dispose()
+
+
 def test_upgraded_schema_matches_fresh_install(tmp_path) -> None:
     fresh = sa.create_engine(f'sqlite:///{tmp_path / "fresh.db"}')
     upgraded = sa.create_engine(f'sqlite:///{tmp_path / "upgraded.db"}')

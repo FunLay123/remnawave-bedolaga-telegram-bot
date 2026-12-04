@@ -759,3 +759,75 @@ async def test_notifier_receives_usable_user_after_session_closes(monkeypatch, t
         assert captured['days'] == 3
         assert captured['referrer'].telegram_id == 1001
         assert captured['referrer'].language == 'ru'
+
+
+@pytest.mark.asyncio
+async def test_first_purchase_device_blocks_connection_bonus_for_new_account(monkeypatch, tmp_path):
+    """REGRESSION: устройство, уже принёсшее +10 за покупку, блокирует +3.
+
+    ``ReferralRewardDevice`` пишется и бонусом за подключение, и бонусом за
+    первую покупку. Второй аккаунт на том же девайсе не должен получить +3.
+    """
+    import app.database.database as database_module
+    import app.services.remnawave_service as remnawave_module
+
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        async with maker() as db:
+            db.add_all(
+                [
+                    _user(1, remnawave_id=100),
+                    _user(2, 1, remnawave_id=200),
+                    _user(3, 1, remnawave_id=300),
+                    _sub(11, 1),
+                ]
+            )
+            await db.flush()
+            db.add_all(
+                [
+                    _anchor(1, 2, created_at=connected - timedelta(days=2)),
+                    _anchor(1, 3, created_at=connected - timedelta(days=1)),
+                ]
+            )
+            await db.commit()
+
+        class _Api:
+            async def get_user_devices_all(self, panel_user_id: int):
+                return {'devices': [{'hwid': 'shared-device'}] if panel_user_id == 200 else []}
+
+        class _Client:
+            async def __aenter__(self):
+                return _Api()
+
+            async def __aexit__(self, *args):
+                return False
+
+        monkeypatch.setattr(database_module, 'AsyncSessionLocal', maker)
+        monkeypatch.setattr(
+            remnawave_module,
+            'RemnaWaveService',
+            lambda: type('S', (), {'get_api_client': staticmethod(lambda: _Client())})(),
+        )
+
+        from app.services.referral_purchase_service import (
+            FirstPurchaseResult,
+            record_first_purchase_reward_devices,
+        )
+
+        created = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1, referee_days=10, referrer_days=10)
+        )
+        assert created == 1
+
+        service = _service(
+            maker,
+            {100: (None, []), 200: (connected, ['shared-device']), 300: (connected, ['shared-device'])},
+        )
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(3, source='webhook')
+
+        assert result.status == 'hwid_match'
+        assert result.matched_hwid == 'shared-device'
+        assert await _connection_ledger(maker) == []
