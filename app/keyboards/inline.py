@@ -1186,9 +1186,10 @@ def get_subscription_keyboard(
 def get_payment_methods_keyboard_with_cart(
     language: str = 'ru',
     amount_kopeks: int = 0,
+    include_test: bool = False,
 ) -> InlineKeyboardMarkup:
     texts = get_texts(language)
-    keyboard = get_payment_methods_keyboard(amount_kopeks, language)
+    keyboard = get_payment_methods_keyboard(amount_kopeks, language, include_test=include_test)
 
     # Добавляем кнопку "Очистить корзину"
     keyboard.inline_keyboard.append(
@@ -1529,7 +1530,11 @@ def _apply_payment_name_overrides(keyboard: list[list[InlineKeyboardButton]]) ->
                 row[idx] = button.model_copy(update={'text': override})
 
 
-def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
+def get_payment_methods_keyboard(
+    amount_kopeks: int,
+    language: str = DEFAULT_LANGUAGE,
+    include_test: bool = False,
+) -> InlineKeyboardMarkup:
     texts = get_texts(language)
     keyboard = []
     has_direct_payment_methods = False
@@ -1540,6 +1545,12 @@ def get_payment_methods_keyboard(amount_kopeks: int, language: str = DEFAULT_LAN
         if amount_kopeks > 0:
             return f'topup_amount|{method}|{amount_kopeks}'
         return f'topup_{method}'
+
+    if include_test and settings.PAYMENT_TEST_MODE:
+        keyboard.append(
+            [InlineKeyboardButton(text='🧪 Тестовая оплата', callback_data=_build_callback('test'))]
+        )
+        has_direct_payment_methods = True
 
     if settings.TELEGRAM_STARS_ENABLED:
         keyboard.append(

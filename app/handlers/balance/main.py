@@ -62,6 +62,13 @@ async def route_payment_by_method(
     # Все остальные методы требуют сессию БД
     from app.database.database import AsyncSessionLocal
 
+    if payment_method == 'test':
+        from .test_payment import process_test_payment_amount
+
+        async with AsyncSessionLocal() as db:
+            await process_test_payment_amount(message, db_user, db, amount_kopeks, state)
+        return True
+
     if payment_method == 'yookassa':
         from .yookassa import process_yookassa_payment_amount
 
@@ -375,7 +382,10 @@ async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db:
         await callback.answer()
         return
 
-    payment_text = get_payment_methods_text(db_user.language)
+    # Тестовый способ оплаты — только администраторам и только при включённом флаге.
+    include_test = bool(settings.PAYMENT_TEST_MODE and settings.is_admin(callback.from_user.id))
+
+    payment_text = get_payment_methods_text(db_user.language, include_test=include_test)
 
     # Проверяем сохранённую корзину для автоподстановки суммы пополнения
     amount_kopeks = 0
@@ -392,7 +402,7 @@ async def show_payment_methods(callback: types.CallbackQuery, db_user: User, db:
 
     full_text = payment_text
 
-    keyboard = get_payment_methods_keyboard(amount_kopeks, db_user.language)
+    keyboard = get_payment_methods_keyboard(amount_kopeks, db_user.language, include_test=include_test)
 
     # Если сообщение недоступно, отправляем новое
     if isinstance(callback.message, InaccessibleMessage):
@@ -803,6 +813,11 @@ def register_balance_handlers(dp: Dispatcher):
     dp.callback_query.register(start_tribute_payment, F.data == 'topup_tribute')
 
     dp.callback_query.register(request_support_topup, F.data == 'topup_support')
+
+    from .test_payment import confirm_test_payment, start_test_payment
+
+    dp.callback_query.register(start_test_payment, F.data == 'topup_test')
+    dp.callback_query.register(confirm_test_payment, F.data.startswith('test_payment_confirm_'))
 
     from .yookassa import check_yookassa_payment_status
 

@@ -11,11 +11,25 @@ def verify_payment_amount(
     return abs(received_kopeks - expected_kopeks) <= tolerance_kopeks
 
 
-def get_available_payment_methods() -> list[dict[str, str]]:
+def get_available_payment_methods(include_test: bool = False) -> list[dict[str, str]]:
     """
     Возвращает список доступных способов оплаты с их настройками
+
+    ``include_test`` добавляет dev-способ «Тестовая оплата». Его показывает
+    только экран пополнения для администраторов при включённом PAYMENT_TEST_MODE.
     """
     methods = []
+
+    if include_test and settings.PAYMENT_TEST_MODE:
+        methods.append(
+            {
+                'id': 'test',
+                'name': 'Тестовая оплата',
+                'icon': '🧪',
+                'description': 'без реального платежа',
+                'callback': 'topup_test',
+            }
+        )
 
     if settings.TELEGRAM_STARS_ENABLED:
         methods.append(
@@ -557,12 +571,12 @@ def get_available_payment_methods() -> list[dict[str, str]]:
     return methods
 
 
-def get_payment_methods_text(language: str) -> str:
+def get_payment_methods_text(language: str, include_test: bool = False) -> str:
     """
     Генерирует текст с описанием доступных способов оплаты
     """
     texts = get_texts(language)
-    methods = get_available_payment_methods()
+    methods = get_available_payment_methods(include_test=include_test)
 
     if not methods:
         return texts.t(
@@ -636,6 +650,8 @@ def is_payment_method_available(method_id: str) -> bool:
     """
     Проверяет, доступен ли конкретный способ оплаты
     """
+    if method_id == 'test':
+        return settings.PAYMENT_TEST_MODE
     if method_id == 'stars':
         return settings.TELEGRAM_STARS_ENABLED
     if method_id == 'yookassa':

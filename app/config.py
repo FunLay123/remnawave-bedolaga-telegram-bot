@@ -711,6 +711,10 @@ class Settings(BaseSettings):
     YOOKASSA_RECURRENT_REQUIRED: bool = False
     YOOKASSA_TEST_MODE: bool = False
     SUPPORT_TOPUP_ENABLED: bool = True
+    # Dev-only: показывает администраторам «Тестовую оплату» на экране пополнения.
+    # Реальный провайдер не вызывается, сумма зачисляется после подтверждения.
+    # Флаг никогда не включать в продакшене: это бесплатное пополнение баланса.
+    PAYMENT_TEST_MODE: bool = False
     PAYMENT_VERIFICATION_AUTO_CHECK_ENABLED: bool = False
     PAYMENT_VERIFICATION_AUTO_CHECK_INTERVAL_MINUTES: int = 10
 
