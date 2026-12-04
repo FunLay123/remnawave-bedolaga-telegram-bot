@@ -186,6 +186,10 @@ class RemnaWaveWebhookService:
     def __init__(self, bot: Bot) -> None:
         self.bot = bot
         self._admin_service = AdminNotificationService(bot)
+        # Referral connection bonus runs through its own DB session. Tests
+        # replace this attribute with a fake; production lazily imports the
+        # global service so the webhook module has no import cycle.
+        self._referral_connection_service: Any | None = None
 
         # Перечитываем coalescing-knob'ы из настроек (env-tunable, без
         # перезапуска кода). Class-level defaults остаются как safety net.
@@ -1849,6 +1853,30 @@ class RemnaWaveWebhookService:
         # user.
         if subscription is not None:
             await record_notification(db, user.id, subscription.id, _MARKER_FIRST_CONNECTED)
+
+        await self._process_referral_connection(user)
+
+    async def _process_referral_connection(self, user: User) -> None:
+        """Best-effort first-connection referral bonus.
+
+        The service opens its own session, so the webhook's ``db`` is never
+        passed. Any failure is logged and swallowed: the user-facing
+        first-connected notification above must not depend on the referral
+        ledger.
+        """
+        service = self._referral_connection_service
+        if service is None:
+            from app.services.referral_connection_service import referral_connection_service
+
+            service = referral_connection_service
+
+        try:
+            await service.process_first_connection(user.id, source='webhook', bot=self.bot)
+        except Exception:
+            logger.exception(
+                'Failed to process referral first connection',
+                user_id=getattr(user, 'id', None),
+            )
 
     async def _handle_bandwidth_threshold(
         self, db: AsyncSession, user: User, subscription: Subscription | None, data: dict

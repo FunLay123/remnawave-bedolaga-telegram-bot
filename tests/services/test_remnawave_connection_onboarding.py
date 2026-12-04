@@ -159,3 +159,41 @@ def test_main_starts_web_app_for_remnawave_webhook_only():
     assert re.search(r'\bor\s+settings\.is_remnawave_webhook_enabled\(\)', expression), (
         'Remnawave webhook must independently satisfy the unified-server startup predicate'
     )
+
+
+class _FakeReferralConnectionService:
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, str]] = []
+
+    async def process_first_connection(self, referee_id: int, *, source: str, bot=None):
+        self.calls.append((referee_id, source))
+
+
+class _RaisingReferralConnectionService:
+    async def process_first_connection(self, referee_id: int, *, source: str, bot=None):
+        raise RuntimeError('referral service unavailable')
+
+
+async def test_first_connected_calls_referral_connection_service(monkeypatch):
+    store = _install_markers(monkeypatch)
+    svc = _service()
+    referral = _FakeReferralConnectionService()
+    svc._referral_connection_service = referral
+    db, user, sub = AsyncMock(), _user(), _sub()
+
+    await svc._handle_first_connected(db, user, sub, {})
+
+    assert referral.calls == [(user.id, 'webhook')]
+    assert (user.id, sub.id, FIRST_CONNECTED, None) in store.rows
+
+
+async def test_referral_connection_failure_does_not_break_notification(monkeypatch):
+    store = _install_markers(monkeypatch)
+    svc = _service()
+    svc._referral_connection_service = _RaisingReferralConnectionService()
+    db, user, sub = AsyncMock(), _user(), _sub()
+
+    await svc._handle_first_connected(db, user, sub, {})
+
+    assert svc._notify_user.await_count == 1
+    assert (user.id, sub.id, FIRST_CONNECTED, None) in store.rows
