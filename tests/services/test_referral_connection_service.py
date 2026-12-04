@@ -6,12 +6,13 @@ import asyncio
 import contextlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import app.services.payment.lava as lava_module
 from app.config import settings
 from app.database.models import (
     Base,
@@ -30,6 +31,8 @@ from app.services.referral_reward_service import (
     REASON_CONNECTION_BONUS,
     REASON_REGISTRATION_DAYS_ONLY,
 )
+from app.services.remnawave_retry_queue import remnawave_retry_queue
+from app.services.subscription_service import SubscriptionService
 from tests.fixtures.sqlite_memory import ensure_real_aiosqlite
 
 
@@ -631,3 +634,128 @@ async def test_concurrent_calls_for_same_referee_grant_once(monkeypatch, tmp_pat
         ledger = await _connection_ledger(maker)
         assert len(ledger) == 1
         assert sum(row.days_granted for row in ledger) == 3
+
+
+async def _ok_sync(self, db, subscription):
+    return object()
+
+
+@pytest.mark.asyncio
+async def test_panel_sync_failure_enqueues_retry(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        notification = AsyncMock()
+        service = _service(maker, notifier=notification)
+        enqueue = MagicMock()
+
+        async def failing_sync(self, db, subscription):
+            raise RuntimeError('panel down')
+
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', failing_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', AsyncMock())
+        monkeypatch.setattr(remnawave_retry_queue, 'enqueue', enqueue)
+
+        await service._post_commit_reward_effects(referrer_id=1, subscription_id=11, days=3, bot=object())
+
+        enqueue.assert_called_once_with(subscription_id=11, user_id=1, action='update')
+
+
+@pytest.mark.asyncio
+async def test_sync_failure_does_not_prevent_lava_or_notification(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        notification = AsyncMock()
+        service = _service(maker, notifier=notification)
+        lava = AsyncMock()
+
+        async def failing_sync(self, db, subscription):
+            raise RuntimeError('panel down')
+
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', failing_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', lava)
+        monkeypatch.setattr(remnawave_retry_queue, 'enqueue', MagicMock())
+
+        await service._post_commit_reward_effects(referrer_id=1, subscription_id=11, days=3, bot=object())
+
+        assert lava.await_count == 1
+        notification.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_lava_failure_does_not_prevent_notification(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        notification = AsyncMock()
+        service = _service(maker, notifier=notification)
+
+        async def failing_lava(db, subscription_id, days):
+            raise RuntimeError('lava down')
+
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', _ok_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', failing_lava)
+
+        await service._post_commit_reward_effects(referrer_id=1, subscription_id=11, days=3, bot=object())
+
+        notification.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_notification_failure_keeps_committed_rows(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+
+        async def failing_notifier(**kwargs):
+            raise RuntimeError('telegram down')
+
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+            notifier=failing_notifier,
+        )
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', _ok_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        events = await _events(maker)
+        assert len(events) == 1 and events[0].status == 'rewarded'
+        ledger = await _connection_ledger(maker)
+        assert len(ledger) == 1 and ledger[0].days_granted == 3
+        assert await _count(maker, ReferralRewardDevice) == 1
+        async with maker() as db:
+            subscription = await db.get(Subscription, 11)
+            assert subscription.end_date > datetime.now(UTC) + timedelta(days=32)
+
+
+@pytest.mark.asyncio
+async def test_notifier_receives_usable_user_after_session_closes(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        captured: dict[str, Any] = {}
+
+        async def capture(*, referrer, days, bot):
+            captured['referrer'] = referrer
+            captured['days'] = days
+
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+            notifier=capture,
+        )
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', _ok_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        assert captured['days'] == 3
+        assert captured['referrer'].telegram_id == 1001
+        assert captured['referrer'].language == 'ru'
