@@ -1838,6 +1838,11 @@ class RemnaWaveWebhookService:
                     user_id=user.id,
                     subscription_id=subscription.id,
                 )
+                # The notification marker also means a previous attempt reached
+                # this handler, but the referral service may still have failed
+                # (it is best-effort). Re-run it on duplicates so a transient
+                # referral failure is retried; the notification stays deduped.
+                await self._process_referral_connection(user)
                 return
 
         await self._notify_user(

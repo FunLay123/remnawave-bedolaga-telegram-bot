@@ -197,3 +197,23 @@ async def test_referral_connection_failure_does_not_break_notification(monkeypat
 
     assert svc._notify_user.await_count == 1
     assert (user.id, sub.id, FIRST_CONNECTED, None) in store.rows
+
+
+async def test_duplicate_first_connected_retries_referral_service(monkeypatch):
+    """The marker dedupes the notification, not the referral retry.
+
+    A previous attempt can have delivered the notification and then failed in
+    the best-effort referral service, leaving no connection event. A duplicate
+    webhook must still call the service without sending the message again.
+    """
+    store = _install_markers(monkeypatch)
+    svc = _service()
+    referral = _FakeReferralConnectionService()
+    svc._referral_connection_service = referral
+    db, user, sub = AsyncMock(), _user(), _sub()
+    store.rows.add((user.id, sub.id, FIRST_CONNECTED, None))
+
+    await svc._handle_first_connected(db, user, sub, {})
+
+    assert referral.calls == [(user.id, 'webhook')]
+    assert svc._notify_user.await_count == 0
