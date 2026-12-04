@@ -59,7 +59,6 @@ def upgrade() -> None:
             sa.Column('checked_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
             sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now()),
         )
-        op.create_index(f'ix_{EVENTS_TABLE}_id', EVENTS_TABLE, ['id'])
         # Один реферал — одно решение, навсегда.
         op.create_index(f'uq_{EVENTS_TABLE}_referee_id', EVENTS_TABLE, ['referee_id'], unique=True)
         # Окно наград пригласившего — выборка последних N дней.
@@ -87,7 +86,6 @@ def upgrade() -> None:
             sa.Column('rewarded', sa.Boolean(), nullable=False, server_default=sa.text('true')),
             sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now()),
         )
-        op.create_index(f'ix_{DEVICES_TABLE}_id', DEVICES_TABLE, ['id'])
         # Одно устройство одного реферала в рамках одного источника — одна строка.
         op.create_index(
             f'uq_{DEVICES_TABLE}_referee_hwid_source',

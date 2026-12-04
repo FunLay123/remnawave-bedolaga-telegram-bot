@@ -3509,7 +3509,7 @@ class ReferralConnectionEvent(Base):
         Index('ix_referral_connection_events_status_checked', 'status', 'checked_at'),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     referrer_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
     referee_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
 
@@ -3542,7 +3542,7 @@ class ReferralRewardDevice(Base):
         Index('ix_referral_reward_devices_hwid_created', 'hwid', 'created_at'),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     referrer_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
     referee_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
     hwid = Column(String(255), nullable=False)

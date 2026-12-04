@@ -63,7 +63,7 @@ class _Clock(datetime):
 def _message() -> SimpleNamespace:
     return SimpleNamespace(
         text='/start ref_partner',
-        from_user=SimpleNamespace(id=42, username='test'),
+        from_user=SimpleNamespace(id=42, username='test', first_name=None, last_name=None),
         bot=object(),
     )
 
@@ -140,3 +140,106 @@ async def test_new_user_still_saves_pending_referral(monkeypatch):
         await start.cmd_start(_message(), _state(), AsyncMock())
 
     save.assert_awaited_once_with(42, 'ref_partner', 77)
+
+
+class _RestoreReached(BaseException):
+    """Останавливаем restore-ветку сразу после подготовки к восстановлению."""
+
+
+async def test_deleted_user_restore_via_start_ignores_referral(monkeypatch):
+    """DELETED-аккаунт уже был в боте: /start refXXX не привязывает реферера.
+
+    Даже свежий ``created_at`` не делает восстановление «новой» регистрацией.
+    """
+    user = SimpleNamespace(
+        id=42,
+        telegram_id=42,
+        created_at=NOW - timedelta(seconds=30),
+        referred_by_id=None,
+        status='deleted',
+        language='ru',
+        subscriptions=[],
+        balance_kopeks=0,
+        username=None,
+        first_name=None,
+        last_name=None,
+    )
+    attach = _patch_start(monkeypatch, db_user=user)
+    monkeypatch.setattr(
+        'app.utils.user_utils.generate_unique_referral_code',
+        AsyncMock(return_value='OWN-CODE'),
+    )
+
+    db = AsyncMock()
+    db.commit = AsyncMock(side_effect=_RestoreReached)
+
+    with pytest.raises(_RestoreReached):
+        await start.cmd_start(_message(), _state(), db, db_user=user)
+
+    attach.assert_not_awaited()
+    assert user.referred_by_id is None
+
+
+def _completion_user(created_at: datetime) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=42,
+        telegram_id=42,
+        created_at=created_at,
+        referred_by_id=None,
+        # Ни ACTIVE, ни DELETED: это ветка «обновляем существующего пользователя».
+        status='blocked',
+        language='ru',
+        balance_kopeks=0,
+        subscriptions=[],
+        username=None,
+        first_name=None,
+        last_name=None,
+    )
+
+
+async def _run_existing_user_completion(flow: str, user, monkeypatch) -> None:
+    db = AsyncMock()
+    db.commit = AsyncMock(side_effect=_AfterReferral)
+    state = SimpleNamespace(
+        get_data=AsyncMock(return_value={'referrer_id': 77, 'language': 'ru'}),
+    )
+    monkeypatch.setattr(start, 'datetime', _Clock)
+    monkeypatch.setattr(start, 'get_user_by_telegram_id', AsyncMock(return_value=user))
+    monkeypatch.setattr(
+        start,
+        '_prepare_telegram_completion_access',
+        AsyncMock(return_value=(SimpleNamespace(allowed=True), None)),
+    )
+    monkeypatch.setattr(start, '_bind_registration_invite', AsyncMock(return_value=True))
+
+    if flow == 'message':
+        message = SimpleNamespace(from_user=SimpleNamespace(id=42), answer=AsyncMock(), bot=object())
+        with pytest.raises(_AfterReferral):
+            await start.complete_registration(message, state, db)
+    else:
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=42),
+            message=SimpleNamespace(answer=AsyncMock()),
+            bot=object(),
+        )
+        with pytest.raises(_AfterReferral):
+            await start.complete_registration_from_callback(callback, state, db)
+
+
+@pytest.mark.parametrize('flow', ['message', 'callback'])
+@pytest.mark.parametrize(
+    ('age', 'attached'),
+    [
+        (timedelta(days=30), False),
+        (timedelta(minutes=10), True),
+        (timedelta(seconds=30), True),
+        (timedelta(minutes=10, seconds=1), False),
+    ],
+)
+async def test_existing_user_completion_respects_window(monkeypatch, flow, age, attached):
+    """Обе ветки завершения регистрации подчиняются тому же окну, что и /start."""
+    user = _completion_user(NOW - age)
+
+    await _run_existing_user_completion(flow, user, monkeypatch)
+
+    assert (user.referred_by_id == 77) is attached

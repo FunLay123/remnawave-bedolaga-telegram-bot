@@ -1521,7 +1521,11 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
                     await save_pending_referral(message.from_user.id, referral_code, referrer.id)
                 except Exception as exc:
                     logger.warning('Failed to persist pending referral', referral_code=referral_code, error=exc)
-            elif db_user.referred_by_id is None and _within_retroactive_referral_window(db_user):
+            elif (
+                db_user.referred_by_id is None
+                and db_user.status != UserStatus.DELETED.value
+                and _within_retroactive_referral_window(db_user)
+            ):
                 # RACE FIX: the miniapp may have created the user row
                 # between the /start link click and this handler firing
                 # (e.g. user tapped the WebApp menu button immediately
@@ -1531,6 +1535,9 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
                 # was created without a referrer. Attach it now —
                 # idempotent and self-referral-safe (see
                 # `attach_referrer_if_missing`).
+                #
+                # DELETED-аккаунт исключён: он уже был в боте, и восстановление
+                # по реферальной ссылке не атрибутируется.
                 from app.services.referral_service import attach_referrer_if_missing
 
                 try:
@@ -2499,18 +2506,16 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=callback.from_user.id)
 
-        # Prevent self-referral when partner re-registers via own campaign link.
-        # Beyond the window the account is not the Mini App race case: applying
-        # the code would attach a referrer to a long-lived account.
-        safe_referrer_id = referrer_id if referrer_id != existing_user.id else None
-        if safe_referrer_id is not None and not _within_retroactive_referral_window(existing_user):
+        # DELETED-аккаунт уже был в боте: реферальная ссылка при восстановлении
+        # не применяется. Привязка разрешена только новой строке пользователя
+        # (создание или окно гонки Mini App), а не восстановлению старой.
+        if referrer_id is not None:
             logger.info(
-                'DELETED-restore: referral attach outside the retroactive window, ignoring',
+                'DELETED-restore: referral code ignored, account is not new',
                 telegram_id=existing_user.telegram_id,
-                referrer_id=safe_referrer_id,
+                referrer_id=referrer_id,
             )
-            safe_referrer_id = None
-        referrer_id = safe_referrer_id
+            referrer_id = None
 
         if not await _bind_registration_invite(
             db, decision=access_decision, user=existing_user, answer_func=callback.message.answer, texts=texts
@@ -2528,7 +2533,6 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
         existing_user.first_name = callback.from_user.first_name
         existing_user.last_name = callback.from_user.last_name
         existing_user.language = language
-        existing_user.referred_by_id = safe_referrer_id
         existing_user.status = UserStatus.ACTIVE.value
         existing_user.balance_kopeks = 0
         existing_user.has_had_paid_subscription = False
@@ -2877,18 +2881,16 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=message.from_user.id)
 
-        # Prevent self-referral when partner re-registers via own campaign link.
-        # Beyond the window the account is not the Mini App race case: applying
-        # the code would attach a referrer to a long-lived account.
-        safe_referrer_id = referrer_id if referrer_id != existing_user.id else None
-        if safe_referrer_id is not None and not _within_retroactive_referral_window(existing_user):
+        # DELETED-аккаунт уже был в боте: реферальная ссылка при восстановлении
+        # не применяется. Привязка разрешена только новой строке пользователя
+        # (создание или окно гонки Mini App), а не восстановлению старой.
+        if referrer_id is not None:
             logger.info(
-                'DELETED-restore: referral attach outside the retroactive window, ignoring',
+                'DELETED-restore: referral code ignored, account is not new',
                 telegram_id=existing_user.telegram_id,
-                referrer_id=safe_referrer_id,
+                referrer_id=referrer_id,
             )
-            safe_referrer_id = None
-        referrer_id = safe_referrer_id
+            referrer_id = None
 
         if not await _bind_registration_invite(
             db, decision=access_decision, user=existing_user, answer_func=message.answer, texts=texts
@@ -2906,7 +2908,6 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
         existing_user.first_name = message.from_user.first_name
         existing_user.last_name = message.from_user.last_name
         existing_user.language = language
-        existing_user.referred_by_id = safe_referrer_id
         existing_user.status = UserStatus.ACTIVE.value
         existing_user.balance_kopeks = 0
         existing_user.has_had_paid_subscription = False

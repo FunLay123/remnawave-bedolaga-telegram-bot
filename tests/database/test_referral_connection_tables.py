@@ -95,6 +95,8 @@ def test_connection_event_indexes_are_declared_in_metadata():
         'status',
         'checked_at',
     ]
+    # PK уже проиндексирован движком — отдельный индекс по id только дублирует его.
+    assert 'ix_referral_connection_events_id' not in indexes
 
 
 def test_reward_device_indexes_are_declared_in_metadata():
@@ -112,3 +114,4 @@ def test_reward_device_indexes_are_declared_in_metadata():
         'hwid',
         'created_at',
     ]
+    assert 'ix_referral_reward_devices_id' not in indexes
