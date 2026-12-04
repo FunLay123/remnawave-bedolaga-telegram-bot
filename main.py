@@ -966,7 +966,7 @@ async def main():
                             )
                         else:
                             logger.warning('Проверка подключений рефералов завершилась без ошибки')
-                    if should_restart_task(
+                    if not killer.exit and should_restart_task(
                         referral_connection_task,
                         enabled=referral_connection_service.is_enabled(),
                     ):
