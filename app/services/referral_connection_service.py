@@ -1,0 +1,768 @@
+"""Бонус пригласившему за первое подключение реферала к VPN.
+
+Событие решается один раз и навсегда: терминальные статусы пишутся в
+``referral_connection_events``, а UNIQUE по ``referee_id`` делает повторную
+награду структурно невозможной. Временные сбои панели или БД терминальной
+строки не создают — тогда событие просто перепроверится вебхуком или фоновым
+опросом.
+
+Схема «только дни» и положительный ``REFERRAL_CONNECTION_BONUS_DAYS`` — жёсткие
+условия входа: в legacy/levels сервис не делает ни одного запроса к БД.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import structlog
+from sqlalchemy import exists, func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import selectinload
+
+from app.config import settings
+from app.database.crud.subscription import add_reward_days
+from app.database.database import AsyncSessionLocal
+from app.database.models import (
+    ReferralConnectionEvent,
+    ReferralEarning,
+    ReferralRewardDevice,
+    ReferralRewardType,
+    User,
+)
+from app.services.referral_purchase_service import _lock_referrer_target, _lock_user
+from app.services.referral_reward_service import (
+    REASON_CONNECTION_BONUS,
+    REASON_REGISTRATION_DAYS_ONLY,
+)
+from app.utils.panel_identity import collect_panel_user_ids
+
+
+logger = structlog.get_logger(__name__)
+
+
+#: Терминальные исходы, которые означают «пара закрыта навсегда».
+TERMINAL_STATUSES = frozenset(
+    {
+        'rewarded',
+        'hwid_match',
+        'no_hwid',
+        'cap_reached',
+        'no_target',
+        'expired',
+        'not_new',
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionResult:
+    """Итог обработки первого подключения."""
+
+    status: str
+    referrer_id: int | None = None
+    referee_id: int | None = None
+    days_granted: int = 0
+    matched_hwid: str | None = None
+    next_slot_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionBonusStatus:
+    """Состояние лимита бонуса для экрана партнёрки."""
+
+    earned_days: int
+    cap_days: int
+    window_days: int
+    next_slot_at: datetime | None
+    can_earn: bool
+
+
+class ReferralConnectionService:
+    """Обрабатывает первое подключение и ведёт фоновый опрос пропущенных."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
+        panel_client_factory: Callable[[], Any] | None = None,
+        notifier: Callable[..., Awaitable[None]] | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._panel_client_factory = panel_client_factory
+        self._notifier = notifier
+        self._bot: Any | None = None
+        self._running = False
+        self._wake_event = asyncio.Event()
+
+    # ------------------------------------------------------------ lifecycle
+
+    def set_bot(self, bot: Any) -> None:
+        self._bot = bot
+
+    def is_enabled(self) -> bool:
+        return settings.is_referral_connection_bonus_enabled()
+
+    def get_check_interval_seconds(self) -> int:
+        raw = getattr(settings, 'REFERRAL_CONNECTION_CHECK_INTERVAL_MINUTES', 30)
+        try:
+            minutes = int(raw)
+        except (TypeError, ValueError):
+            minutes = 30
+        # Чаще минуты смысла нет: панель обновляет firstConnectedAt с задержкой.
+        return max(60, minutes * 60)
+
+    async def start_monitoring(self) -> None:
+        self._running = True
+        interval = self.get_check_interval_seconds()
+        logger.info('🔄 Запуск проверки бонуса за подключение рефералов', interval_seconds=interval)
+
+        while self._running:
+            # Сбрасываем до прохода: событие, пришедшее во время проверки,
+            # разбудит wait_for ниже и даст ещё один проход без ожидания.
+            self._wake_event.clear()
+            try:
+                await self.run_pending_check(bot=self._bot)
+            except Exception:
+                logger.exception('Referral connection pending check failed')
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=interval)
+            except TimeoutError:
+                pass
+
+    async def stop(self) -> None:
+        self._running = False
+        # Не ждём окончания интервала при остановке приложения.
+        self._wake_event.set()
+
+    # --------------------------------------------------------------- panel
+
+    def _panel_client(self) -> Any:
+        if self._panel_client_factory is not None:
+            return self._panel_client_factory()
+        from app.services.remnawave_service import RemnaWaveService
+
+        return RemnaWaveService().get_api_client()
+
+    async def _fetch_panel_snapshot(self, panel_user_ids: list[int]) -> tuple[datetime | None, set[str]]:
+        """Вернуть самое раннее ``firstConnectedAt`` и все HWID пользователя.
+
+        Ошибка любого запроса пробрасывается наверх: это временный сбой панели,
+        и событие должно остаться неразрешённым для повтора.
+        """
+        if not panel_user_ids:
+            return None, set()
+
+        first_connected_at: datetime | None = None
+        hwids: set[str] = set()
+        async with self._panel_client() as api:
+            for panel_user_id in panel_user_ids:
+                panel_user = await api.get_user_by_id(panel_user_id)
+                if panel_user is not None:
+                    connected_at = getattr(panel_user, 'first_connected_at', None)
+                    if connected_at is not None and (first_connected_at is None or connected_at < first_connected_at):
+                        first_connected_at = connected_at
+
+                response = await api.get_user_devices_all(panel_user_id)
+                for device in (response or {}).get('devices', []) or []:
+                    hwid = device.get('hwid') or device.get('deviceId') or device.get('id')
+                    if hwid:
+                        hwids.add(str(hwid))
+        return first_connected_at, hwids
+
+    # ------------------------------------------------------------- helpers
+
+    @staticmethod
+    def _result_from_event(event: ReferralConnectionEvent) -> ConnectionResult:
+        return ConnectionResult(
+            status=event.status,
+            referrer_id=event.referrer_id,
+            referee_id=event.referee_id,
+            days_granted=int(event.days_granted or 0),
+            matched_hwid=event.matched_hwid,
+        )
+
+    async def _get_event(self, db: AsyncSession, referee_id: int) -> ReferralConnectionEvent | None:
+        result = await db.execute(
+            select(ReferralConnectionEvent)
+            .where(ReferralConnectionEvent.referee_id == referee_id)
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
+    async def _read_existing_result(self, db: AsyncSession, referee_id: int) -> ConnectionResult | None:
+        event = await self._get_event(db, referee_id)
+        return self._result_from_event(event) if event is not None else None
+
+    async def _record_terminal(
+        self,
+        db: AsyncSession,
+        *,
+        referrer_id: int,
+        referee_id: int,
+        status: str,
+        first_connected_at: datetime | None = None,
+        matched_hwid: str | None = None,
+        days_granted: int = 0,
+    ) -> ConnectionResult:
+        """Записать терминальный исход. Гонку по ``referee_id`` проигрывает мирно."""
+        now = datetime.now(UTC)
+        try:
+            db.add(
+                ReferralConnectionEvent(
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status=status,
+                    matched_hwid=matched_hwid,
+                    days_granted=days_granted,
+                    first_connected_at=first_connected_at,
+                    checked_at=now,
+                )
+            )
+            await db.commit()
+        except IntegrityError:
+            # Параллельный вебхук/опрос уже записал исход. Возвращаем его:
+            # повторная попытка не должна ни менять статус, ни начислять дни.
+            await db.rollback()
+            existing = await self._read_existing_result(db, referee_id)
+            if existing is not None:
+                return existing
+            return ConnectionResult(
+                status='error',
+                referrer_id=referrer_id,
+                referee_id=referee_id,
+            )
+        return ConnectionResult(
+            status=status,
+            referrer_id=referrer_id,
+            referee_id=referee_id,
+            days_granted=days_granted,
+            matched_hwid=matched_hwid,
+        )
+
+    async def _load_user_with_subscriptions(self, db: AsyncSession, user_id: int) -> User | None:
+        result = await db.execute(
+            select(User)
+            .where(User.id == user_id)
+            .options(selectinload(User.subscriptions))
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
+    # ------------------------------------------------------------- process
+
+    async def process_first_connection(self, referee_id: int, *, source: str, bot: Any = None) -> ConnectionResult:
+        """Решить бонус за первое подключение приглашённого.
+
+        ``pending`` и ``not_referred`` не создают строку события. ``error`` —
+        временный сбой: следующий вызов (вебхук или опрос) повторит проверку.
+        """
+        if not self.is_enabled():
+            return ConnectionResult(status='not_referred', referee_id=referee_id)
+
+        async with self._session_factory() as db:
+            referee = await self._load_user_with_subscriptions(db, referee_id)
+            if referee is None or not referee.referred_by_id or referee.referred_by_id == referee.id:
+                return ConnectionResult(status='not_referred', referee_id=referee_id)
+
+            referrer_id = int(referee.referred_by_id)
+
+            # Якорь регистрации — единственное доказательство, что пара пришла
+            # из реферальной ссылки, а не из рекламной кампании или админской
+            # привязки. Кампанийные регистрации бонус не получают.
+            anchor_result = await db.execute(
+                select(ReferralEarning)
+                .where(
+                    ReferralEarning.user_id == referrer_id,
+                    ReferralEarning.referral_id == referee_id,
+                    ReferralEarning.reason == REASON_REGISTRATION_DAYS_ONLY,
+                )
+                .limit(1)
+            )
+            anchor = anchor_result.scalar_one_or_none()
+            if anchor is None or anchor.campaign_id is not None:
+                return ConnectionResult(
+                    status='not_referred',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+            existing = await self._read_existing_result(db, referee_id)
+            if existing is not None:
+                return existing
+
+            try:
+                first_connected_at, referee_hwids = await self._fetch_panel_snapshot(collect_panel_user_ids(referee))
+            except Exception as error:
+                logger.warning(
+                    'Referral connection check postponed: panel unavailable',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                    error=str(error),
+                )
+                return ConnectionResult(
+                    status='error',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+            now = datetime.now(UTC)
+            anchor_created_at = anchor.created_at or now
+            expiry_at = anchor_created_at + timedelta(days=settings.REFERRAL_CONNECTION_EXPIRY_DAYS)
+
+            if first_connected_at is None:
+                if now > expiry_at:
+                    return await self._record_terminal(
+                        db,
+                        referrer_id=referrer_id,
+                        referee_id=referee_id,
+                        status='expired',
+                    )
+                return ConnectionResult(
+                    status='pending',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+            if first_connected_at < anchor_created_at:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='not_new',
+                    first_connected_at=first_connected_at,
+                )
+
+            # Подключение должно состояться внутри окна, а не только факт его
+            # наличия: иначе опрос через полгода наградил бы «первое» подключение
+            # по ссылке, привязка которой уже потеряла смысл.
+            if first_connected_at > expiry_at:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='expired',
+                    first_connected_at=first_connected_at,
+                )
+
+            if not referee_hwids and settings.REFERRAL_CONNECTION_REQUIRE_HWID:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='no_hwid',
+                    first_connected_at=first_connected_at,
+                )
+
+            try:
+                referrer = await self._load_user_with_subscriptions(db, referrer_id)
+                if referrer is None:
+                    return await self._record_terminal(
+                        db,
+                        referrer_id=referrer_id,
+                        referee_id=referee_id,
+                        status='no_target',
+                        first_connected_at=first_connected_at,
+                    )
+                _, referrer_hwids = await self._fetch_panel_snapshot(collect_panel_user_ids(referrer))
+            except Exception as error:
+                logger.warning(
+                    'Referral connection check postponed: referrer panel unavailable',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                    error=str(error),
+                )
+                return ConnectionResult(
+                    status='error',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+            shared = referee_hwids & referrer_hwids
+            if shared:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='hwid_match',
+                    first_connected_at=first_connected_at,
+                    matched_hwid=min(shared),
+                )
+
+            # Кластер уже награждённых рефералов: тот же девайс не должен
+            # приносить дни второй раз под другим аккаунтом.
+            if referee_hwids:
+                cluster_result = await db.execute(
+                    select(ReferralRewardDevice.hwid).where(
+                        ReferralRewardDevice.referrer_id == referrer_id,
+                        ReferralRewardDevice.referee_id != referee_id,
+                        ReferralRewardDevice.rewarded.is_(True),
+                        ReferralRewardDevice.hwid.in_(referee_hwids),
+                    )
+                )
+                cluster_hwids = set(cluster_result.scalars().all())
+                if cluster_hwids:
+                    return await self._record_terminal(
+                        db,
+                        referrer_id=referrer_id,
+                        referee_id=referee_id,
+                        status='hwid_match',
+                        first_connected_at=first_connected_at,
+                        matched_hwid=min(cluster_hwids),
+                    )
+
+            # Лок пригласившего сериализует окно и начисление: два реферала,
+            # подключившиеся одновременно, не должны оба увидеть 12 дней.
+            if await _lock_user(db, referrer_id) is None:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='no_target',
+                    first_connected_at=first_connected_at,
+                )
+
+            window_days = settings.REFERRAL_CONNECTION_WINDOW_DAYS
+            cap_days = settings.REFERRAL_CONNECTION_CAP_DAYS
+            bonus_days = settings.REFERRAL_CONNECTION_BONUS_DAYS
+            window_start = now - timedelta(days=window_days)
+            granted_result = await db.execute(
+                select(func.coalesce(func.sum(ReferralEarning.days_granted), 0)).where(
+                    ReferralEarning.user_id == referrer_id,
+                    ReferralEarning.reason == REASON_CONNECTION_BONUS,
+                    ReferralEarning.created_at > window_start,
+                )
+            )
+            granted_days = int(granted_result.scalar_one() or 0)
+            if granted_days >= cap_days:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='cap_reached',
+                    first_connected_at=first_connected_at,
+                )
+
+            target = await _lock_referrer_target(db, referrer_id)
+            if target is None:
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='no_target',
+                    first_connected_at=first_connected_at,
+                )
+
+            try:
+                extended = await add_reward_days(db, target, bonus_days)
+            except SQLAlchemyError as error:
+                await db.rollback()
+                logger.error(
+                    'Referral connection bonus failed while extending subscription',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                    error=str(error),
+                    exc_info=True,
+                )
+                return ConnectionResult(
+                    status='error',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+            if extended is None:
+                await db.rollback()
+                return await self._record_terminal(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    status='no_target',
+                    first_connected_at=first_connected_at,
+                )
+
+            subscription_id = extended.id
+            tariff_id = extended.tariff_id
+
+            try:
+                db.add(
+                    ReferralEarning(
+                        user_id=referrer_id,
+                        referral_id=referee_id,
+                        amount_kopeks=0,
+                        reason=REASON_CONNECTION_BONUS,
+                        reward_type=ReferralRewardType.DAYS.value,
+                        level=1,
+                        days_granted=bonus_days,
+                        tariff_id=tariff_id,
+                    )
+                )
+                db.add(
+                    ReferralConnectionEvent(
+                        referrer_id=referrer_id,
+                        referee_id=referee_id,
+                        status='rewarded',
+                        days_granted=bonus_days,
+                        first_connected_at=first_connected_at,
+                        checked_at=now,
+                    )
+                )
+                for hwid in sorted(referee_hwids):
+                    db.add(
+                        ReferralRewardDevice(
+                            referrer_id=referrer_id,
+                            referee_id=referee_id,
+                            hwid=hwid,
+                            source='connection',
+                            rewarded=True,
+                        )
+                    )
+                await db.commit()
+            except IntegrityError:
+                # Уникальный referee_id: параллельная попытка уже закрыла пару
+                # и, возможно, начислила дни. Её транзакция — источник правды.
+                await db.rollback()
+                existing = await self._read_existing_result(db, referee_id)
+                if existing is not None:
+                    return existing
+                logger.error(
+                    'Referral connection reward conflicted without a stored event',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                )
+                return ConnectionResult(
+                    status='error',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+            except SQLAlchemyError as error:
+                await db.rollback()
+                logger.error(
+                    'Referral connection reward failed, transaction rolled back',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                    error=str(error),
+                    exc_info=True,
+                )
+                return ConnectionResult(
+                    status='error',
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+
+        # Побочные эффекты — строго после коммита: сбой панели, Lava или
+        # телеграма не имеет права откатить уже выданные дни.
+        try:
+            await self._post_commit_reward_effects(
+                referrer_id=referrer_id,
+                subscription_id=subscription_id,
+                days=bonus_days,
+                bot=bot,
+            )
+        except Exception:
+            logger.exception(
+                'Failed to run referral connection post-commit effects',
+                referee_id=referee_id,
+                referrer_id=referrer_id,
+                subscription_id=subscription_id,
+            )
+
+        logger.info(
+            'Referral connection bonus rewarded',
+            referee_id=referee_id,
+            referrer_id=referrer_id,
+            days=bonus_days,
+            source=source,
+        )
+        return ConnectionResult(
+            status='rewarded',
+            referrer_id=referrer_id,
+            referee_id=referee_id,
+            days_granted=bonus_days,
+        )
+
+    # --------------------------------------------------------- bonus status
+
+    async def get_bonus_status(
+        self,
+        db: AsyncSession,
+        referrer_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> ConnectionBonusStatus:
+        """Сколько дней начислено за окно и когда откроется следующий слот."""
+        now = now or datetime.now(UTC)
+        window_days = settings.REFERRAL_CONNECTION_WINDOW_DAYS
+        cap_days = settings.REFERRAL_CONNECTION_CAP_DAYS
+        window_start = now - timedelta(days=window_days)
+
+        rows = (
+            (
+                await db.execute(
+                    select(ReferralEarning)
+                    .where(
+                        ReferralEarning.user_id == referrer_id,
+                        ReferralEarning.reason == REASON_CONNECTION_BONUS,
+                        ReferralEarning.created_at > window_start,
+                    )
+                    .order_by(ReferralEarning.created_at.asc(), ReferralEarning.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        earned_days = sum(int(row.days_granted or 0) for row in rows)
+        if earned_days < cap_days:
+            return ConnectionBonusStatus(
+                earned_days=earned_days,
+                cap_days=cap_days,
+                window_days=window_days,
+                next_slot_at=None,
+                can_earn=True,
+            )
+
+        remaining = earned_days
+        last_removed: ReferralEarning | None = None
+        for row in rows:
+            if remaining < cap_days:
+                break
+            remaining -= int(row.days_granted or 0)
+            last_removed = row
+
+        next_slot_at = last_removed.created_at + timedelta(days=window_days) if last_removed is not None else None
+        return ConnectionBonusStatus(
+            earned_days=earned_days,
+            cap_days=cap_days,
+            window_days=window_days,
+            next_slot_at=next_slot_at,
+            can_earn=False,
+        )
+
+    # ----------------------------------------------------------- pending scan
+
+    async def run_pending_check(self, *, limit: int = 100, bot: Any = None) -> int:
+        """Наградить подключившихся, чей вебхук потерялся. Возвращает число закрытых."""
+        if not self.is_enabled():
+            return 0
+
+        async with self._session_factory() as db:
+            candidate_result = await db.execute(
+                select(ReferralEarning.referral_id)
+                .join(User, User.id == ReferralEarning.referral_id)
+                .where(
+                    ReferralEarning.reason == REASON_REGISTRATION_DAYS_ONLY,
+                    ReferralEarning.campaign_id.is_(None),
+                    ~exists(
+                        select(ReferralConnectionEvent.id).where(
+                            ReferralConnectionEvent.referee_id == ReferralEarning.referral_id
+                        )
+                    ),
+                )
+                .order_by(ReferralEarning.created_at.asc(), ReferralEarning.id.asc())
+                .limit(limit)
+            )
+            referee_ids = list(candidate_result.scalars().all())
+
+        processed = 0
+        for referee_id in referee_ids:
+            result = await self.process_first_connection(referee_id, source='poll', bot=bot)
+            if result.status != 'pending':
+                processed += 1
+
+        if processed:
+            logger.info('Referral connection pending check finished', processed=processed)
+        return processed
+
+    # ------------------------------------------------------ post-commit hook
+
+    async def _post_commit_reward_effects(
+        self,
+        *,
+        referrer_id: int,
+        subscription_id: int,
+        days: int,
+        bot: Any = None,
+    ) -> None:
+        """Синхронизировать панель, сдвинуть Lava и уведомить пригласившего."""
+        from app.database.models import Subscription
+        from app.services.payment.lava import shift_lava_next_charge_after_manual_extension
+        from app.services.remnawave_retry_queue import remnawave_retry_queue
+        from app.services.subscription_service import SubscriptionService
+
+        async with self._session_factory() as db:
+            subscription = await db.get(Subscription, subscription_id)
+            if subscription is None:
+                return
+
+            subscription_user_id = subscription.user_id
+            try:
+                synced = await SubscriptionService().sync_remnawave_user(db, subscription)
+            except Exception as error:
+                logger.error(
+                    'Failed to sync referral connection reward subscription',
+                    subscription_id=subscription_id,
+                    error=str(error),
+                )
+                remnawave_retry_queue.enqueue(
+                    subscription_id=subscription_id,
+                    user_id=subscription_user_id,
+                    action='update',
+                )
+            else:
+                if synced is None:
+                    logger.warning(
+                        'Referral connection reward sync returned no result',
+                        subscription_id=subscription_id,
+                    )
+                    remnawave_retry_queue.enqueue(
+                        subscription_id=subscription_id,
+                        user_id=subscription_user_id,
+                        action='update',
+                    )
+
+            try:
+                await shift_lava_next_charge_after_manual_extension(db, subscription_id, days)
+            except Exception as error:
+                logger.warning(
+                    'Failed to shift Lava charge after referral connection reward',
+                    subscription_id=subscription_id,
+                    error=str(error),
+                )
+
+            referrer = await db.get(User, referrer_id)
+            if referrer is None:
+                return
+
+        await self._notify_referrer(referrer=referrer, days=days, bot=bot)
+
+    async def _notify_referrer(self, *, referrer: User, days: int, bot: Any) -> None:
+        if self._notifier is not None:
+            await self._notifier(referrer=referrer, days=days, bot=bot)
+            return
+
+        if bot is None:
+            return
+
+        from app.services.referral_service import send_referral_notification
+        from app.utils.pricing_utils import _pluralize_days_ru
+
+        days_text = f'{days} {_pluralize_days_ru(days)}'
+        message = (
+            '<tg-emoji emoji-id="5235695112419303615">🎉</tg-emoji> '
+            '<b>Друг подключился к VPN</b>\n\n'
+            f'Вам +{days_text} к текущей подписке.'
+        )
+        await send_referral_notification(
+            bot,
+            referrer.telegram_id,
+            message,
+            user=referrer,
+            bonus_days=days,
+            level=1,
+        )
+
+
+referral_connection_service = ReferralConnectionService()

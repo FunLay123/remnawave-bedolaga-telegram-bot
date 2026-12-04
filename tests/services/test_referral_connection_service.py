@@ -1,0 +1,633 @@
+"""First-connection referral bonus: eligibility, anti-fraud, window and grant."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.config import settings
+from app.database.models import (
+    Base,
+    ReferralConnectionEvent,
+    ReferralEarning,
+    ReferralRewardDevice,
+    ReferralRewardType,
+    Subscription,
+    SubscriptionStatus,
+    User,
+)
+from app.services.referral_connection_service import (
+    ReferralConnectionService,
+)
+from app.services.referral_reward_service import (
+    REASON_CONNECTION_BONUS,
+    REASON_REGISTRATION_DAYS_ONLY,
+)
+from tests.fixtures.sqlite_memory import ensure_real_aiosqlite
+
+
+TABLES = list(Base.metadata.sorted_tables)
+
+
+def _pin_settings(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_WINDOW_DAYS', 14)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CAP_DAYS', 15)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_EXPIRY_DAYS', 30)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_REQUIRE_HWID', True)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CHECK_INTERVAL_MINUTES', 30)
+
+
+@contextlib.asynccontextmanager
+async def _database(monkeypatch, tmp_path):
+    ensure_real_aiosqlite(monkeypatch)
+    url = f'sqlite+aiosqlite:///{(tmp_path / "referral-connection.db").as_posix()}'
+    engine = create_async_engine(url)
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda connection: Base.metadata.create_all(connection, tables=TABLES))
+    maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    try:
+        yield maker
+    finally:
+        await engine.dispose()
+
+
+def _user(
+    uid: int,
+    referred_by_id: int | None = None,
+    *,
+    remnawave_id: int | None = None,
+    created_at: datetime | None = None,
+) -> User:
+    return User(
+        id=uid,
+        telegram_id=1000 + uid,
+        first_name=f'U{uid}',
+        language='ru',
+        balance_kopeks=0,
+        referred_by_id=referred_by_id,
+        remnawave_id=remnawave_id,
+        created_at=created_at or datetime.now(UTC),
+    )
+
+
+def _sub(
+    sub_id: int,
+    user_id: int,
+    *,
+    status: str = SubscriptionStatus.ACTIVE.value,
+    trial: bool = False,
+    days: int = 30,
+) -> Subscription:
+    now = datetime.now(UTC)
+    return Subscription(
+        id=sub_id,
+        user_id=user_id,
+        remnawave_short_id=f'sub{sub_id}',
+        status=status,
+        is_trial=trial,
+        start_date=now - timedelta(days=1),
+        end_date=now + timedelta(days=days),
+        traffic_limit_gb=100,
+        device_limit=1,
+    )
+
+
+def _anchor(
+    referrer_id: int,
+    referee_id: int,
+    *,
+    created_at: datetime | None = None,
+    campaign_id: int | None = None,
+) -> ReferralEarning:
+    return ReferralEarning(
+        user_id=referrer_id,
+        referral_id=referee_id,
+        amount_kopeks=0,
+        reason=REASON_REGISTRATION_DAYS_ONLY,
+        reward_type=ReferralRewardType.DAYS.value,
+        level=1,
+        days_granted=0,
+        campaign_id=campaign_id,
+        created_at=created_at or datetime.now(UTC),
+    )
+
+
+def _bonus_row(referrer_id: int, referee_id: int, *, days: int, created_at: datetime) -> ReferralEarning:
+    return ReferralEarning(
+        user_id=referrer_id,
+        referral_id=referee_id,
+        amount_kopeks=0,
+        reason=REASON_CONNECTION_BONUS,
+        reward_type=ReferralRewardType.DAYS.value,
+        level=1,
+        days_granted=days,
+        created_at=created_at,
+    )
+
+
+class _PanelUser:
+    def __init__(self, first_connected_at: datetime | None) -> None:
+        self.first_connected_at = first_connected_at
+
+
+class _PanelApi:
+    def __init__(self, snapshots: dict[int, tuple[datetime | None, list[str]]]) -> None:
+        self._snapshots = snapshots
+
+    async def get_user_by_id(self, panel_user_id: int) -> _PanelUser | None:
+        snapshot = self._snapshots.get(panel_user_id)
+        if snapshot is None:
+            return None
+        return _PanelUser(snapshot[0])
+
+    async def get_user_devices_all(self, panel_user_id: int) -> dict[str, list[dict[str, str]]]:
+        snapshot = self._snapshots.get(panel_user_id)
+        hwids = snapshot[1] if snapshot is not None else []
+        return {'devices': [{'hwid': hwid} for hwid in hwids]}
+
+
+class _PanelClient:
+    def __init__(self, api: Any) -> None:
+        self._api = api
+
+    async def __aenter__(self) -> Any:
+        return self._api
+
+    async def __aexit__(self, *args: object) -> bool:
+        return False
+
+
+def _service(maker, snapshots: dict[int, tuple[datetime | None, list[str]]] | None = None, **kwargs):
+    if snapshots is None:
+        snapshots = {}
+    factory = lambda: _PanelClient(_PanelApi(snapshots))  # noqa: E731
+    return ReferralConnectionService(session_factory=maker, panel_client_factory=factory, **kwargs)
+
+
+async def _seed_pair(
+    maker,
+    *,
+    anchor_created_at: datetime | None = None,
+    campaign_id: int | None = None,
+    referee_remnawave_id: int | None = 200,
+    referrer_remnawave_id: int | None = 100,
+    with_referrer_subscription: bool = True,
+    referee_referred_by: int | object | None = ...,
+    referrer_days: int = 30,
+) -> None:
+    """Create A (referrer) and B (referee) with the days-only registration anchor."""
+    now = datetime.now(UTC)
+    async with maker() as db:
+        referrer = _user(1, remnawave_id=referrer_remnawave_id)
+        referred_by = 1 if referee_referred_by is ... else referee_referred_by
+        referee = _user(2, referred_by, remnawave_id=referee_remnawave_id)
+        db.add_all([referrer, referee])
+        if with_referrer_subscription:
+            db.add(_sub(11, 1, days=referrer_days))
+        db.add(_anchor(1, 2, created_at=anchor_created_at or now, campaign_id=campaign_id))
+        await db.commit()
+
+
+async def _count(maker, model) -> int:
+    async with maker() as db:
+        return int((await db.execute(select(func.count()).select_from(model))).scalar_one())
+
+
+async def _events(maker) -> list[ReferralConnectionEvent]:
+    async with maker() as db:
+        return list((await db.execute(select(ReferralConnectionEvent))).scalars().all())
+
+
+async def _connection_ledger(maker) -> list[ReferralEarning]:
+    async with maker() as db:
+        return list(
+            (await db.execute(select(ReferralEarning).where(ReferralEarning.reason == REASON_CONNECTION_BONUS)))
+            .scalars()
+            .all()
+        )
+
+
+@pytest.mark.asyncio
+async def test_fresh_referral_with_distinct_hwids_is_rewarded(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        snaps = {100: (connected, ['referrer-device']), 200: (connected, ['referee-device'])}
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+
+        service = _service(maker, snaps)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        assert result.days_granted == 3
+        assert result.referrer_id == 1
+
+        events = await _events(maker)
+        assert len(events) == 1 and events[0].status == 'rewarded'
+        ledger = await _connection_ledger(maker)
+        assert len(ledger) == 1 and ledger[0].days_granted == 3
+        devices = await _count(maker, ReferralRewardDevice)
+        assert devices == 1
+
+        async with maker() as db:
+            subscription = await db.get(Subscription, 11)
+            assert subscription.end_date > datetime.now(UTC) + timedelta(days=32)
+
+
+@pytest.mark.asyncio
+async def test_user_without_referrer_is_not_referred_and_stores_nothing(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker, referee_referred_by=None)
+        service = _service(maker, {200: (datetime.now(UTC), ['referee-device'])})
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'not_referred'
+        assert await _events(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_self_referral_is_not_referred(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker, referee_referred_by=2)
+        service = _service(maker, {200: (datetime.now(UTC), ['referee-device'])})
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'not_referred'
+        assert await _events(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_campaign_anchor_is_not_referred(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker, campaign_id=5)
+        service = _service(maker, {200: (datetime.now(UTC), ['referee-device'])})
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'not_referred'
+        assert await _events(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_existing_event_is_returned_without_double_grant(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        async with maker() as db:
+            db.add(
+                ReferralConnectionEvent(
+                    referrer_id=1,
+                    referee_id=2,
+                    status='hwid_match',
+                    checked_at=datetime.now(UTC),
+                )
+            )
+            await db.commit()
+
+        service = _service(maker, {200: (datetime.now(UTC), ['referee-device'])})
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'hwid_match'
+        assert await _connection_ledger(maker) == []
+        assert await _count(maker, ReferralConnectionEvent) == 1
+
+
+@pytest.mark.asyncio
+async def test_referee_without_hwid_is_blocked(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        service = _service(maker, {100: (None, ['referrer-device']), 200: (connected, [])})
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'no_hwid'
+        events = await _events(maker)
+        assert len(events) == 1 and events[0].status == 'no_hwid'
+        assert await _connection_ledger(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_referee_hwid_matching_referrer_is_blocked(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        service = _service(
+            maker,
+            {100: (None, ['shared-device']), 200: (connected, ['shared-device'])},
+        )
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'hwid_match'
+        assert result.matched_hwid == 'shared-device'
+        events = await _events(maker)
+        assert events[0].status == 'hwid_match'
+        assert await _connection_ledger(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_referee_hwid_matching_rewarded_cluster_is_blocked(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        async with maker() as db:
+            db.add(
+                ReferralRewardDevice(
+                    referrer_id=1,
+                    referee_id=3,
+                    hwid='cluster-device',
+                    source='connection',
+                    rewarded=True,
+                )
+            )
+            await db.commit()
+
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['cluster-device'])},
+        )
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'hwid_match'
+        assert result.matched_hwid == 'cluster-device'
+        assert await _connection_ledger(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_no_connection_before_expiry_is_pending(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker, anchor_created_at=datetime.now(UTC) - timedelta(days=10))
+        service = _service(maker, {})
+
+        result = await service.process_first_connection(2, source='poll')
+
+        assert result.status == 'pending'
+        assert await _events(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_no_connection_after_expiry_is_expired(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker, anchor_created_at=datetime.now(UTC) - timedelta(days=31))
+        service = _service(maker, {})
+
+        result = await service.process_first_connection(2, source='poll')
+
+        assert result.status == 'expired'
+        events = await _events(maker)
+        assert len(events) == 1 and events[0].status == 'expired'
+
+
+@pytest.mark.asyncio
+async def test_connection_older_than_registration_is_not_new(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        registered = datetime.now(UTC) - timedelta(days=5)
+        await _seed_pair(maker, anchor_created_at=registered)
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (registered - timedelta(days=1), ['referee-device'])},
+        )
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'not_new'
+        assert await _connection_ledger(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_referrer_without_eligible_subscription_gets_no_target(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(
+            maker,
+            anchor_created_at=connected - timedelta(days=1),
+            with_referrer_subscription=False,
+        )
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+        )
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'no_target'
+        events = await _events(maker)
+        assert events[0].status == 'no_target'
+        assert await _connection_ledger(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_twelve_days_in_window_still_awards_three(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        async with maker() as db:
+            db.add(_bonus_row(1, 3, days=12, created_at=datetime.now(UTC) - timedelta(days=2)))
+            await db.commit()
+
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+        )
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        ledger = await _connection_ledger(maker)
+        assert sum(row.days_granted for row in ledger) == 15
+
+
+@pytest.mark.asyncio
+async def test_fifteen_days_in_window_reaches_cap(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        async with maker() as db:
+            db.add(_bonus_row(1, 3, days=15, created_at=datetime.now(UTC) - timedelta(days=2)))
+            await db.commit()
+
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+        )
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'cap_reached'
+        ledger = await _connection_ledger(maker)
+        assert len(ledger) == 1  # только заранее созданная строка
+        assert sum(row.days_granted for row in ledger) == 15
+
+
+@pytest.mark.asyncio
+async def test_bonus_exactly_window_old_is_outside(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        fixed_now = datetime(2026, 6, 1, 12, tzinfo=UTC)
+        async with maker() as db:
+            db.add(_bonus_row(1, 3, days=3, created_at=fixed_now - timedelta(days=14)))
+            await db.commit()
+
+        service = _service(maker)
+        async with maker() as db:
+            status = await service.get_bonus_status(db, 1, now=fixed_now)
+
+        assert status.earned_days == 0
+        assert status.can_earn is True
+        assert status.next_slot_at is None
+
+
+@pytest.mark.asyncio
+async def test_bonus_just_inside_window_counts(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        fixed_now = datetime(2026, 6, 1, 12, tzinfo=UTC)
+        async with maker() as db:
+            db.add(
+                _bonus_row(
+                    1,
+                    3,
+                    days=3,
+                    created_at=fixed_now - timedelta(days=13, hours=23),
+                )
+            )
+            await db.commit()
+
+        service = _service(maker)
+        async with maker() as db:
+            status = await service.get_bonus_status(db, 1, now=fixed_now)
+
+        assert status.earned_days == 3
+        assert status.can_earn is True
+
+
+@pytest.mark.asyncio
+async def test_cap_status_reports_next_slot(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        fixed_now = datetime(2026, 6, 1, 12, tzinfo=UTC)
+        oldest = fixed_now - timedelta(days=13)
+        async with maker() as db:
+            db.add(_bonus_row(1, 3, days=12, created_at=oldest))
+            db.add(_bonus_row(1, 4, days=3, created_at=fixed_now - timedelta(days=1)))
+            await db.commit()
+
+        service = _service(maker)
+        async with maker() as db:
+            status = await service.get_bonus_status(db, 1, now=fixed_now)
+
+        assert status.earned_days == 15
+        assert status.can_earn is False
+        assert status.next_slot_at == oldest + timedelta(days=14)
+
+
+@pytest.mark.asyncio
+async def test_second_referee_with_twelve_days_never_exceeds_cap(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        async with maker() as db:
+            db.add_all([_user(1, remnawave_id=100)])
+            db.add_all(
+                [
+                    _user(2, 1, remnawave_id=200),
+                    _user(3, 1, remnawave_id=300),
+                ]
+            )
+            db.add(_sub(11, 1))
+            db.add_all(
+                [
+                    _anchor(1, 2, created_at=connected - timedelta(days=1)),
+                    _anchor(1, 3, created_at=connected - timedelta(days=1)),
+                    _bonus_row(1, 4, days=12, created_at=datetime.now(UTC) - timedelta(days=2)),
+                ]
+            )
+            await db.commit()
+
+        snaps = {
+            100: (None, ['referrer-device']),
+            200: (connected, ['referee-two']),
+            300: (connected, ['referee-three']),
+        }
+        service = _service(maker, snaps)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        first = await service.process_first_connection(2, source='webhook')
+        second = await service.process_first_connection(3, source='webhook')
+
+        assert first.status == 'rewarded'
+        assert second.status == 'cap_reached'
+        ledger = await _connection_ledger(maker)
+        assert sum(row.days_granted for row in ledger) <= 15
+
+
+@pytest.mark.asyncio
+async def test_panel_error_returns_error_and_creates_no_event(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+
+        def broken_factory():
+            raise RuntimeError('panel is down')
+
+        service = ReferralConnectionService(session_factory=maker, panel_client_factory=broken_factory)
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'error'
+        assert await _events(maker) == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_for_same_referee_grant_once(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+        )
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        await asyncio.gather(
+            service.process_first_connection(2, source='webhook'),
+            service.process_first_connection(2, source='poll'),
+            return_exceptions=True,
+        )
+
+        events = await _events(maker)
+        assert len(events) == 1
+        assert events[0].status == 'rewarded'
+        ledger = await _connection_ledger(maker)
+        assert len(ledger) == 1
+        assert sum(row.days_granted for row in ledger) == 3

@@ -19,28 +19,15 @@ import structlog
 
 from app.database.models import User
 from app.external.remnawave_api import RemnaWaveInvalidUserIdError
+from app.utils.panel_identity import collect_panel_user_ids
 
 
 logger = structlog.get_logger(__name__)
 
 
-def _collect_panel_user_ids(user: User) -> list[int]:
-    """Return every distinct RemnaWave panel user id the user is attached to.
-
-    Includes the legacy single-tariff `user.remnawave_id` AND each
-    multi-tariff subscription's `remnawave_id`. De-duped while
-    preserving insertion order so the most-likely-active id is queried
-    first.
-    """
-    seen: dict[int, None] = {}  # ordered set
-    panel_user_id = getattr(user, 'remnawave_id', None)
-    if panel_user_id:
-        seen[panel_user_id] = None
-    for sub in getattr(user, 'subscriptions', None) or []:
-        sub_panel_user_id = getattr(sub, 'remnawave_id', None)
-        if sub_panel_user_id:
-            seen.setdefault(sub_panel_user_id, None)
-    return list(seen.keys())
+# Backward-compatible private alias: the helper used to live here and callers
+# (including tests) still import it under the old name.
+_collect_panel_user_ids = collect_panel_user_ids
 
 
 async def verify_hwid_belongs_to_user(user: User, hwid: str) -> bool:
