@@ -3487,6 +3487,74 @@ class ReferralEarning(Base):
         return self.amount_kopeks / 100
 
 
+class ReferralConnectionEvent(Base):
+    """Первое подключение приглашённого к VPN — решённое один раз и навсегда.
+
+    Терминальные статусы (``rewarded``, ``hwid_match``, ``no_hwid``,
+    ``cap_reached``, ``no_target``, ``expired``, ``not_new``) закрывают пару
+    навсегда: повторных попыток и повторных наград быть не может. Временный
+    сбой панели или БД строку НЕ создаёт — тогда проверка просто повторится.
+
+    ``pending`` и ``not_referred`` намеренно не хранятся: первое — это ещё не
+    событие, второе вообще не про бонус.
+
+    UNIQUE на ``referee_id`` — структурная защита от гонки вебхука и фонового
+    опроса: оба пути могут одновременно увидеть отсутствие строки.
+    """
+
+    __tablename__ = 'referral_connection_events'
+    __table_args__ = (
+        Index('uq_referral_connection_events_referee_id', 'referee_id', unique=True),
+        Index('ix_referral_connection_events_referrer_created', 'referrer_id', 'created_at'),
+        Index('ix_referral_connection_events_status_checked', 'status', 'checked_at'),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    referrer_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    referee_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+
+    status = Column(String(64), nullable=False)
+    # HWID, совпавший с устройством пригласившего или его другого реферала.
+    # NULL для остальных статусов.
+    matched_hwid = Column(String(255), nullable=True)
+    days_granted = Column(Integer, nullable=False, default=0, server_default='0')
+    first_connected_at = Column(AwareDateTime(), nullable=True)
+    checked_at = Column(AwareDateTime(), nullable=False, default=func.now())
+    created_at = Column(AwareDateTime(), default=func.now())
+
+    referrer = relationship('User', foreign_keys=[referrer_id])
+    referee = relationship('User', foreign_keys=[referee_id])
+
+
+class ReferralRewardDevice(Base):
+    """HWID, уже принёсший награду: база для строгой проверки пересечений.
+
+    Пишется и бонусом за подключение, и бонусом за первую покупку — поэтому у
+    строки есть ``source``. ``rewarded=False`` оставлен на будущее: сейчас
+    пишутся только rewarded-устройства, но уникальность пары
+    (referee_id, hwid, source) не должна мешать пометить неудачную попытку.
+    """
+
+    __tablename__ = 'referral_reward_devices'
+    __table_args__ = (
+        Index('uq_referral_reward_devices_referee_hwid_source', 'referee_id', 'hwid', 'source', unique=True),
+        Index('ix_referral_reward_devices_referrer_hwid', 'referrer_id', 'hwid'),
+        Index('ix_referral_reward_devices_hwid_created', 'hwid', 'created_at'),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    referrer_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    referee_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    hwid = Column(String(255), nullable=False)
+    # 'connection' — бонус за первое подключение, 'first_purchase' — за покупку.
+    source = Column(String(64), nullable=False)
+    rewarded = Column(Boolean, nullable=False, default=True, server_default='true')
+    created_at = Column(AwareDateTime(), default=func.now())
+
+    referrer = relationship('User', foreign_keys=[referrer_id])
+    referee = relationship('User', foreign_keys=[referee_id])
+
+
 class WithdrawalRequestStatus(Enum):
     """Статусы заявки на вывод реферального баланса."""
 
