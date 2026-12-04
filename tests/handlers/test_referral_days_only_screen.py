@@ -7,6 +7,7 @@ import pytest
 import app.handlers.referral as referral_handler
 from app.config import settings
 from app.database.models import SubscriptionStatus
+from app.services.referral_connection_service import ConnectionBonusStatus
 from app.utils.referral_ui import build_days_only_referral_screen
 
 
@@ -273,6 +274,78 @@ def test_zero_bonus_terms_are_omitted(monkeypatch, trial_bonus, purchase_bonus):
         assert 'вам и другу' in text
     if trial_bonus == 0 and purchase_bonus == 0:
         assert 'За каждого друга' not in text
+
+
+def _connection_bonus(*, earned_days=6, cap_days=15, window_days=14, next_slot_at=None, can_earn=True):
+    return ConnectionBonusStatus(
+        earned_days=earned_days,
+        cap_days=cap_days,
+        window_days=window_days,
+        next_slot_at=next_slot_at,
+        can_earn=can_earn,
+    )
+
+
+def _active_user_screen_text(connection_bonus):
+    text, _keyboard = build_days_only_referral_screen(
+        user=_user(subscriptions=[_sub(SubscriptionStatus.ACTIVE.value)]),
+        summary={'invited_count': 0, 'paid_referrals_count': 0, 'total_earned_days': 0},
+        bot_referral_link='https://t.me/bot?start=ref_ABC123',
+        trial_available=False,
+        connection_bonus=connection_bonus,
+    )
+    return text
+
+
+def test_connection_bonus_shows_earned_days_and_bonus(monkeypatch):
+    """Экран показывает реальный прогресс окна, а не обещание «сколько-то»."""
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+
+    text = _active_user_screen_text(_connection_bonus(earned_days=6))
+
+    assert 'За подключения друзей' in text
+    assert '+3 дня за первое подключение друга' in text
+    assert 'За последние 14 дней: 6 из 15' in text
+    # Условия первой покупки не вытесняются новым блоком.
+    assert 'За каждого друга' in text
+
+
+def test_connection_bonus_with_free_slot_does_not_claim_limit(monkeypatch):
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+
+    text = _active_user_screen_text(_connection_bonus(earned_days=6, can_earn=True))
+
+    assert 'лимит исчерпан' not in text.lower()
+    assert 'Следующая награда: +3' in text
+
+
+def test_connection_bonus_at_cap_shows_next_slot_date(monkeypatch):
+    """Упершись в лимит, пользователь должен видеть, когда слот откроется."""
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+
+    text = _active_user_screen_text(
+        _connection_bonus(
+            earned_days=15,
+            can_earn=False,
+            next_slot_at=datetime(2027, 1, 15, 12, 0, tzinfo=UTC),
+        )
+    )
+
+    assert '15 из 15' in text
+    assert '15.01.2027' in text
+    assert 'Лимит исчерпан' in text
+    assert 'не приносят дни до 15.01.2027' in text
+
+
+def test_connection_bonus_absent_when_service_disabled(monkeypatch):
+    """Выключенный бонус не должен появляться на экране даже намёком."""
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+
+    text = _active_user_screen_text(None)
+
+    assert 'За подключения друзей' not in text
+    assert 'из 15' not in text
+    assert 'Следующая награда' not in text
 
 
 @pytest.mark.asyncio

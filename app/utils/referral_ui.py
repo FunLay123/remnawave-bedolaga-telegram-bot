@@ -10,6 +10,7 @@ CTA триала (или переход в «Мою подписку», если
 from __future__ import annotations
 
 import html
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -18,6 +19,11 @@ from sqlalchemy import inspect as sa_inspect
 from app.config import settings
 from app.database.models import SubscriptionStatus
 from app.utils.referral_eligibility import is_referral_reward_target
+from app.utils.timezone import format_local_datetime
+
+
+if TYPE_CHECKING:
+    from app.services.referral_connection_service import ConnectionBonusStatus
 
 
 HEADER = '<tg-emoji emoji-id="5235695112419303615">🤝</tg-emoji> <b>Партнёрская программа</b>'
@@ -101,12 +107,52 @@ def _share_url(link: str) -> str:
     )
 
 
+def _connection_bonus_block(connection_bonus: ConnectionBonusStatus | None) -> str:
+    """Блок «бонус за подключение» — только когда сервис отдал состояние.
+
+    ``None`` означает, что бонус выключен: экран не должен обещать дни,
+    которые сервис не начислит. Числа берутся из состояния и настроек, а не
+    из текста, чтобы лимит на экране совпадал с лимитом в расчёте.
+    """
+    if connection_bonus is None:
+        return ''
+
+    bonus_days = int(settings.REFERRAL_CONNECTION_BONUS_DAYS)
+    if bonus_days <= 0:
+        return ''
+
+    window_days = int(connection_bonus.window_days)
+    cap_days = int(connection_bonus.cap_days)
+    earned_days = int(connection_bonus.earned_days)
+
+    lines = [
+        f'  +{bonus_days} {_days_word(bonus_days)} за первое подключение друга',
+        f'  За последние {window_days} {_days_word(window_days)}: {earned_days} из {cap_days}',
+    ]
+
+    next_slot_at = connection_bonus.next_slot_at
+    if connection_bonus.can_earn:
+        # Слот свободен: следующее подключение принесёт дни сразу, и обещать
+        # дату не нужно — её нет.
+        lines.append(f'  Следующая награда: +{bonus_days} сразу после подключения друга')
+    else:
+        slot_date = format_local_datetime(next_slot_at, '%d.%m.%Y') if next_slot_at is not None else None
+        if slot_date:
+            lines.append(f'  Следующая награда: +{bonus_days}, доступна с {slot_date}')
+            lines.append(f'  Лимит исчерпан: новые подключения не приносят дни до {slot_date}.')
+        else:
+            lines.append('  Лимит исчерпан: новые подключения не приносят дни.')
+
+    return f'{RECEIVED} <b>За подключения друзей</b>\n' + '\n'.join(lines) + '\n\n'
+
+
 def build_days_only_referral_screen(
     *,
     user,
     summary: dict,
     bot_referral_link: str,
     trial_available: bool,
+    connection_bonus: ConnectionBonusStatus | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Собирает текст и клавиатуру партнёрки для схемы «только дни».
 
@@ -166,12 +212,15 @@ def build_days_only_referral_screen(
     if terms_lines:
         terms_block = f'{TERMS} <b>За каждого друга</b>\n' + '\n'.join(terms_lines) + '\n\n'
 
+    connection_block = _connection_bonus_block(connection_bonus)
+
     text = (
         f'{HEADER}\n\n'
         f'{INVITED} Приглашено: <b>{int(summary.get("invited_count") or 0)}</b>\n'
         f'{PAID} Оплатили: <b>{int(summary.get("paid_referrals_count") or 0)}</b>\n'
         f'{RECEIVED} Получено бонусом: <b>+{int(summary.get("total_earned_days") or 0)} дн.</b>\n\n'
         f'{terms_block}'
+        f'{connection_block}'
         f'<blockquote><code>{html.escape(bot_referral_link)}</code></blockquote>'
     )
 

@@ -77,11 +77,26 @@ async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: A
         bot_username = (await callback.bot.get_me()).username
         bot_referral_link = settings.get_bot_referral_link(db_user.referral_code, bot_username)
         summary = await get_user_referral_summary(db, db_user.id)
+        connection_bonus = None
+        if settings.is_referral_connection_bonus_enabled():
+            from app.services.referral_connection_service import referral_connection_service
+
+            try:
+                connection_bonus = await referral_connection_service.get_bonus_status(db, db_user.id)
+            except Exception as error:
+                # Состояние лимита — украшение экрана: его сбой не должен
+                # прятать саму партнёрку и ссылку.
+                logger.warning(
+                    'Не удалось получить состояние бонуса за подключение для экрана партнёрки',
+                    user_id=db_user.id,
+                    error=error,
+                )
         text, keyboard = build_days_only_referral_screen(
             user=db_user,
             summary=summary,
             bot_referral_link=bot_referral_link,
             trial_available=is_trial_available_for_referral(db_user),
+            connection_bonus=connection_bonus,
         )
         # force_text: с ENABLE_LOGO_MODE экран уходит фото-сообщением, а CTA
         # «Начать триал» и следующий activate_trial редактируют текст сообщения.
