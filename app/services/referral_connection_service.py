@@ -821,7 +821,7 @@ class ReferralConnectionService:
         days_text = f'{days} {_pluralize_days_ru(days)}'
         message = (
             '<tg-emoji emoji-id="5235695112419303615">🎉</tg-emoji> '
-            '<b>Друг подключился к VPN</b>\n\n'
+            '<b>Друг подключился</b>\n\n'
             f'Вам +{days_text} к текущей подписке.'
         )
         await send_referral_notification(

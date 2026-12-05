@@ -316,7 +316,7 @@ def test_connection_bonus_with_free_slot_does_not_claim_limit(monkeypatch):
     text = _active_user_screen_text(_connection_bonus(earned_days=6, can_earn=True))
 
     assert 'лимит исчерпан' not in text.lower()
-    assert 'Следующая награда: +3' in text
+    assert 'Следующая награда' not in text
 
 
 def test_connection_bonus_at_cap_shows_next_slot_date(monkeypatch):

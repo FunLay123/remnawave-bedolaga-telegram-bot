@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -703,6 +704,26 @@ async def test_concurrent_calls_for_same_referee_grant_once(monkeypatch, tmp_pat
 
 async def _ok_sync(self, db, subscription):
     return object()
+
+
+@pytest.mark.asyncio
+async def test_referrer_push_text(monkeypatch):
+    """Пуш не должен обещать «к VPN»: друг мог подключиться и не к VPN-клиенту."""
+    captured: dict[str, Any] = {}
+
+    async def fake_send(bot, telegram_id, message, **kwargs):
+        captured['message'] = message
+
+    import app.services.referral_service as referral_service_module
+
+    monkeypatch.setattr(referral_service_module, 'send_referral_notification', fake_send)
+
+    service = ReferralConnectionService()
+    await service._notify_referrer(referrer=SimpleNamespace(telegram_id=1001), days=3, bot=object())
+
+    assert 'Друг подключился' in captured['message']
+    assert 'к VPN' not in captured['message']
+    assert 'Вам +3 дня' in captured['message']
 
 
 @pytest.mark.asyncio
