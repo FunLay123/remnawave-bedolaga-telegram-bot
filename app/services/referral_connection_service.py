@@ -138,28 +138,59 @@ def _first_fingerprint(field: str, *candidates: Any) -> str | None:
     return None
 
 
-def _latest_request_ip(history: Any) -> str | None:
-    """IP самой свежей записи истории запросов подписки.
+def _parse_request_at(value: Any) -> datetime | None:
+    """``requestAt`` панели как дата; ``None``, если формат не распознан.
 
-    Панель отдаёт записи без документированного порядка. Сравнение
-    ``requestAt`` как ISO-строк надёжно для одинакового формата, но формат
-    может отличаться, поэтому сортировка обёрнута в try/except с откатом на
-    последнюю запись списка.
+    Сравнивать даты строками нельзя: ``Z`` и ``+00:00`` обозначают один момент,
+    а сортируются по-разному, и «последняя» запись оказывалась бы случайной.
     """
-    if not isinstance(history, dict):
+    if not isinstance(value, str) or not value.strip():
         return None
-    records = history.get('records')
-    if not isinstance(records, list) or not records:
-        return None
-
-    latest: Any = None
+    text = value.strip()
+    if text.endswith('Z'):
+        text = f'{text[:-1]}+00:00'
     try:
-        latest = max(records, key=lambda record: str(record.get('requestAt') or ''))
-    except Exception:
-        latest = records[-1]
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _newest_history_record(histories: list[Any]) -> dict[str, Any] | None:
+    """Самая свежая запись среди историй всех панельных аккаунтов.
+
+    Свежесть определяется по ``requestAt``; записи с нераспознанной датой
+    считаются самыми старыми, но всё равно участвуют — иначе на неизвестном
+    формате IP терялся бы совсем. При равных датах выигрывает более поздний
+    по порядку обхода: панель отдаёт записи от старых к новым.
+    """
+    best: dict[str, Any] | None = None
+    best_at: datetime | None = None
+    for history in histories:
+        if not isinstance(history, dict):
+            continue
+        records = history.get('records')
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            record_at = _parse_request_at(record.get('requestAt'))
+            if best is None or (record_at is not None and (best_at is None or record_at >= best_at)):
+                best = record
+                best_at = record_at
+    return best
+
+
+def _latest_request_ip(histories: list[Any]) -> str | None:
+    """IP самой свежей записи среди историй запросов подписки.
+
+    У пользователя бывает несколько панельных аккаунтов, и «последний запрос»
+    должен быть один на человека, а не по одному на аккаунт: иначе в снимке
+    окажутся и старый, и новый адрес, и проверка пересечений даст ложный сигнал.
+    """
+    latest = _newest_history_record(histories)
     if latest is None:
-        latest = records[-1]
-    if not isinstance(latest, dict):
         return None
     return _first_fingerprint('request_ip', latest.get('requestIp'), latest.get('request_ip'))
 
@@ -174,24 +205,34 @@ async def _collect_panel_devices(
 
     Устройство без HWID не создаётся: панель не отдаёт его в списке устройств,
     и строка без HWID нарушила бы ``NOT NULL`` в ``referral_reward_devices``.
+
+    IP берётся **один на снимок** — самый свежий запрос среди всех панельных
+    аккаунтов. Панель не связывает адрес с конкретным устройством, поэтому
+    привязывать старый IP к одному аккаунту, а новый к другому значило бы
+    сравнивать разные моменты времени.
     """
-    devices: list[PanelDeviceSnapshot] = []
-    for panel_user_id in panel_user_ids:
-        response = await api.get_user_devices_all(panel_user_id)
-        request_ip = None
-        if with_history:
+    histories: list[Any] = []
+    if with_history:
+        for panel_user_id in panel_user_ids:
             try:
-                request_ip = _latest_request_ip(await api.get_subscription_request_history(panel_user_id))
+                histories.append(await api.get_subscription_request_history(panel_user_id))
             except Exception as error:
                 # История — необязательное обогащение: без неё награда всё равно
                 # решается, поэтому сбой ручки наружу не пробрасывается.
+                # Ни идентификатор аккаунта, ни текст исключения не логируем:
+                # первое — персональные данные, второе может содержать тело
+                # ответа панели.
                 logger.debug(
                     'Referral connection: request history unavailable',
-                    panel_user_id=panel_user_id,
-                    error=str(error),
+                    error_type=type(error).__name__,
                 )
-        # Ответ панели не документирован: не-словарь или отсутствие ``devices``
-        # означает «устройств нет», а не сбой всей проверки.
+
+    # Ответ панели не документирован: не-словарь или отсутствие ``devices``
+    # означает «устройств нет», а не сбой всей проверки.
+    request_ip = _latest_request_ip(histories)
+    devices: list[PanelDeviceSnapshot] = []
+    for panel_user_id in panel_user_ids:
+        response = await api.get_user_devices_all(panel_user_id)
         for device in (response.get('devices') if isinstance(response, dict) else None) or []:
             if not isinstance(device, dict):
                 continue
@@ -430,7 +471,6 @@ class ReferralConnectionService:
 
     async def _find_fingerprint_matches(
         self,
-        db: AsyncSession,
         *,
         referrer_id: int,
         referee_id: int,
@@ -443,6 +483,11 @@ class ReferralConnectionService:
         список не влияет, блокировки по IP и отпечатку нет. HWID генерирует
         клиент, поэтому Happ и v2RayTun на одном телефоне дают разные HWID и
         точная проверка пересечение не видит.
+
+        Читает в **собственной** сессии. На PostgreSQL упавший запрос переводит
+        транзакцию в состояние ``aborted``, и дальше в ней падает всё подряд —
+        включая начисление дней. Отдельная сессия гарантирует, что сбой аудита
+        не отравит транзакцию награды, даже если вызывающий код не откатился.
 
         Пустые значения не сравниваются никогда: ``NULL`` — это «неизвестно»,
         а не «совпало», поэтому ``None == None`` совпадением не становится.
@@ -470,25 +515,26 @@ class ReferralConnectionService:
                 )
             )
 
-        rows = (
-            await db.execute(
-                select(
-                    ReferralRewardDevice.referee_id,
-                    ReferralRewardDevice.request_ip,
-                    ReferralRewardDevice.platform,
-                    ReferralRewardDevice.device_model,
-                    ReferralRewardDevice.os_version,
+        async with self._session_factory() as audit_db:
+            rows = (
+                await audit_db.execute(
+                    select(
+                        ReferralRewardDevice.referee_id,
+                        ReferralRewardDevice.request_ip,
+                        ReferralRewardDevice.platform,
+                        ReferralRewardDevice.device_model,
+                        ReferralRewardDevice.os_version,
+                    )
+                    .where(
+                        ReferralRewardDevice.referrer_id == referrer_id,
+                        ReferralRewardDevice.referee_id != referee_id,
+                        ReferralRewardDevice.rewarded.is_(True),
+                        or_(*conditions),
+                    )
+                    .order_by(ReferralRewardDevice.id.asc())
+                    .limit(_FINGERPRINT_MATCH_SCAN_LIMIT)
                 )
-                .where(
-                    ReferralRewardDevice.referrer_id == referrer_id,
-                    ReferralRewardDevice.referee_id != referee_id,
-                    ReferralRewardDevice.rewarded.is_(True),
-                    or_(*conditions),
-                )
-                .order_by(ReferralRewardDevice.id.asc())
-                .limit(_FINGERPRINT_MATCH_SCAN_LIMIT)
-            )
-        ).all()
+            ).all()
 
         matches: list[tuple[int, str]] = []
         seen: set[tuple[int, str]] = set()
@@ -566,7 +612,7 @@ class ReferralConnectionService:
                 'Failed to send referral fingerprint admin notification',
                 referee_id=referee_id,
                 referrer_id=referrer_id,
-                error=str(error),
+                error_type=type(error).__name__,
             )
 
     # ------------------------------------------------------------- process
@@ -770,7 +816,6 @@ class ReferralConnectionService:
             # без сигнала админам пара всё равно награждается.
             try:
                 fingerprint_matches = await self._find_fingerprint_matches(
-                    db,
                     referrer_id=referrer_id,
                     referee_id=referee_id,
                     devices=list(referee_snapshot.devices),
@@ -780,7 +825,7 @@ class ReferralConnectionService:
                     'Referral connection fingerprint check skipped',
                     referee_id=referee_id,
                     referrer_id=referrer_id,
-                    error=str(error),
+                    error_type=type(error).__name__,
                 )
                 fingerprint_matches = []
 

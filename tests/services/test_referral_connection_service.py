@@ -1431,7 +1431,6 @@ async def test_empty_values_never_match(monkeypatch, tmp_path):
         service = _service(maker)
         async with maker() as db:
             matches = await service._find_fingerprint_matches(
-                db,
                 referrer_id=1,
                 referee_id=3,
                 devices=[_snapshot()],
@@ -1454,7 +1453,6 @@ async def test_partial_fingerprint_never_matches(monkeypatch, tmp_path):
         service = _service(maker)
         async with maker() as db:
             matches = await service._find_fingerprint_matches(
-                db,
                 referrer_id=1,
                 referee_id=3,
                 devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15')],
@@ -1483,7 +1481,6 @@ async def test_other_referrers_referee_is_not_a_match(monkeypatch, tmp_path):
         service = _service(maker)
         async with maker() as db:
             matches = await service._find_fingerprint_matches(
-                db,
                 referrer_id=1,
                 referee_id=3,
                 devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15', request_ip='10.0.0.2')],
@@ -1512,7 +1509,6 @@ async def test_current_referee_is_excluded_from_matches(monkeypatch, tmp_path):
         service = _service(maker)
         async with maker() as db:
             matches = await service._find_fingerprint_matches(
-                db,
                 referrer_id=1,
                 referee_id=2,
                 devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15', request_ip='10.0.0.2')],
@@ -1540,7 +1536,6 @@ async def test_unrewarded_rows_are_not_matched(monkeypatch, tmp_path):
         service = _service(maker)
         async with maker() as db:
             matches = await service._find_fingerprint_matches(
-                db,
                 referrer_id=1,
                 referee_id=3,
                 devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15')],
@@ -1554,8 +1549,7 @@ async def test_no_devices_make_no_query(monkeypatch, tmp_path):
     _pin_settings(monkeypatch)
     async with _database(monkeypatch, tmp_path) as maker:
         service = _service(maker)
-        async with maker() as db:
-            matches = await service._find_fingerprint_matches(db, referrer_id=1, referee_id=2, devices=[])
+        matches = await service._find_fingerprint_matches(referrer_id=1, referee_id=2, devices=[])
         assert matches == []
 
 
@@ -1578,10 +1572,86 @@ async def test_both_signals_are_reported_separately(monkeypatch, tmp_path):
         service = _service(maker)
         async with maker() as db:
             matches = await service._find_fingerprint_matches(
-                db,
                 referrer_id=1,
                 referee_id=3,
                 devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15', request_ip='10.0.0.2')],
             )
 
         assert set(matches) == {(2, 'ip'), (2, 'fingerprint')}
+
+
+@pytest.mark.asyncio
+async def test_matcher_failure_does_not_break_the_reward(monkeypatch, tmp_path):
+    """Сбой аудита не имеет права отменить награду.
+
+    На PostgreSQL упавший запрос переводит транзакцию в ``aborted``, после чего
+    в ней падает всё: лок, чтение лимита, начисление дней. Матчер поэтому читает
+    в собственной сессии — проверяем, что награда всё равно выдана, а третья
+    сторона получила только предупреждение.
+    """
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_two_referees(maker, connected=datetime.now(UTC))
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (datetime.now(UTC), [])},
+            {'hwid': 'new-device', 'platform': 'Android', 'deviceModel': 'Pixel 8', 'osVersion': '15'},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        async def failing_matcher(**_kwargs):
+            raise RuntimeError('audit query failed')
+
+        monkeypatch.setattr(service, '_find_fingerprint_matches', failing_matcher)
+        notify = AsyncMock()
+        monkeypatch.setattr(service, '_notify_fingerprint_matches', notify)
+
+        result = await service.process_first_connection(5, source='webhook', bot=object())
+
+        assert result.status == 'rewarded'
+        assert result.days_granted == 3
+        assert len(await _connection_ledger(maker)) == 1
+        notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_matcher_reads_in_its_own_session(monkeypatch, tmp_path):
+    """Матчер не должен видеть незакоммиченные строки вызывающей транзакции.
+
+    Проверяем именно изоляцию: матчер открывает свою сессию, поэтому награда,
+    добавленная, но не закоммиченная в родительской сессии, ему не видна.
+    """
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1), _user(3, 1)])
+            await db.commit()
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            request_ip='10.0.0.2',
+        )
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                referrer_id=1,
+                referee_id=3,
+                devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15')],
+            )
+            # Сессия вызывающего кода остаётся рабочей: запрос матчера её не тронул.
+            assert (await db.execute(select(func.count()).select_from(ReferralRewardDevice))).scalar_one() == 1
+
+        assert matches == [(2, 'fingerprint')]
+
+
+@pytest.mark.asyncio
+async def test_no_fingerprint_means_no_query(monkeypatch, tmp_path):
+    """Без отпечатка и IP матчер не ходит в базу вовсе."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        service = _service(maker)
+        assert await service._find_fingerprint_matches(referrer_id=1, referee_id=3, devices=[_snapshot()]) == []

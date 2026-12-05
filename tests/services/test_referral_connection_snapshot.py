@@ -202,17 +202,90 @@ async def test_values_are_stripped_and_truncated_to_column_sizes(api_stub):
 
 
 async def test_each_panel_id_gets_its_own_ip(api_stub):
-    """У пользователя может быть несколько панельных аккаунтов."""
+    """У пользователя может быть несколько панельных аккаунтов.
+
+    IP один на снимок — самый свежий запрос среди всех аккаунтов. Панель не
+    связывает адрес с конкретным устройством, поэтому «свой IP на аккаунт»
+    означал бы сравнение разных моментов времени.
+    """
     api_stub.devices = {100: [{'hwid': 'first'}], 101: [{'hwid': 'second'}]}
     api_stub.history = {
-        100: {'records': [{'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.1'}]},
+        100: {'records': [{'requestAt': '2026-12-01T10:00:00Z', 'requestIp': '10.0.0.1'}]},
         101: {'records': [{'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.9'}]},
     }
     snapshot = await _collect_panel_devices(api_stub, [100, 101], with_history=True)
     assert {device.hwid: device.request_ip for device in snapshot} == {
-        'first': '10.0.0.1',
+        'first': '10.0.0.9',
         'second': '10.0.0.9',
     }
+
+
+async def test_newest_ip_wins_regardless_of_panel_id_order(api_stub):
+    """Свежесть определяется датой, а не порядком панельных аккаунтов."""
+    api_stub.devices = {100: [{'hwid': 'first'}], 101: [{'hwid': 'second'}]}
+    api_stub.history = {
+        100: {'records': [{'requestAt': '2026-12-01T10:00:00Z', 'requestIp': '10.0.0.1'}]},
+        101: {'records': [{'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.9'}]},
+    }
+
+    forward = await _collect_panel_devices(api_stub, [100, 101], with_history=True)
+    backward = await _collect_panel_devices(api_stub, [101, 100], with_history=True)
+
+    assert {device.request_ip for device in forward} == {'10.0.0.9'}
+    assert {device.request_ip for device in backward} == {'10.0.0.9'}
+
+
+async def test_newest_record_wins_across_multiple_records_of_one_account(api_stub):
+    """Внутри одного аккаунта берётся запись с максимальным ``requestAt``."""
+    api_stub.devices = {100: [{'hwid': 'first'}], 101: [{'hwid': 'second'}]}
+    api_stub.history = {
+        100: {
+            'records': [
+                {'requestAt': '2026-12-01T10:00:00Z', 'requestIp': '10.0.0.1'},
+                {'requestAt': '2026-12-09T10:00:00Z', 'requestIp': '10.0.0.7'},
+            ]
+        },
+        101: {'records': [{'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.9'}]},
+    }
+    snapshot = await _collect_panel_devices(api_stub, [100, 101], with_history=True)
+
+    assert {device.request_ip for device in snapshot} == {'10.0.0.7'}
+
+
+async def test_offset_and_zulu_timestamps_are_compared_as_dates(api_stub):
+    """``Z`` и ``+00:00`` — один момент; строками они сравниваются неверно."""
+    api_stub.devices = {200: [{'hwid': 'phone'}]}
+    api_stub.history = {
+        200: {
+            'records': [
+                # По строке '2026-12-05T09:00:00+03:00' > '2026-12-05T10:00:00Z',
+                # но по времени наоборот: 06:00 UTC против 10:00 UTC.
+                {'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.2'},
+                {'requestAt': '2026-12-05T09:00:00+03:00', 'requestIp': '10.0.0.1'},
+            ]
+        }
+    }
+    snapshot = await _collect_panel_devices(api_stub, [200], with_history=True)
+
+    assert snapshot[0].request_ip == '10.0.0.2'
+
+
+async def test_history_failure_of_one_account_keeps_ip_of_another(api_stub):
+    """Сбой истории одного аккаунта не обнуляет IP, полученный с другого."""
+
+    class _Partial(_ApiStub):
+        async def get_subscription_request_history(self, panel_user_id: int) -> dict[str, Any]:
+            if panel_user_id == 100:
+                raise RuntimeError('panel down')
+            return self.history.get(panel_user_id, {'total': 0, 'records': []})
+
+    api_stub = _Partial()
+    api_stub.devices = {100: [{'hwid': 'first'}], 101: [{'hwid': 'second'}]}
+    api_stub.history = {101: {'records': [{'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.9'}]}}
+
+    snapshot = await _collect_panel_devices(api_stub, [100, 101], with_history=True)
+
+    assert {device.request_ip for device in snapshot} == {'10.0.0.9'}
 
 
 async def test_malformed_devices_payload_is_treated_as_empty(api_stub):
