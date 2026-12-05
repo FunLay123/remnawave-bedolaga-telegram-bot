@@ -305,6 +305,7 @@ def test_connection_bonus_shows_earned_days_and_bonus(monkeypatch):
 
     assert 'За подключения друзей' in text
     assert '+3 дня за первое подключение друга' in text
+    assert 'в приложении' in text
     assert 'За последние 14 дней: 6 из 15' in text
     # Условия первой покупки не вытесняются новым блоком.
     assert 'За каждого друга' in text

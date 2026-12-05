@@ -126,7 +126,7 @@ def _connection_bonus_block(connection_bonus: ConnectionBonusStatus | None) -> s
     earned_days = int(connection_bonus.earned_days)
 
     lines = [
-        f'  +{bonus_days} {_days_word(bonus_days)} за первое подключение друга',
+        f'  +{bonus_days} {_days_word(bonus_days)} за первое подключение друга в приложении',
         f'  За последние {window_days} {_days_word(window_days)}: {earned_days} из {cap_days}',
     ]
 
