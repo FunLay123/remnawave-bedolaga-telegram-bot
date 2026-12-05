@@ -68,6 +68,157 @@ async def collect_panel_hwids(api: Any, panel_user_ids: list[int]) -> set[str]:
 
 
 @dataclass(frozen=True, slots=True)
+class PanelDeviceSnapshot:
+    """Одно устройство из ответа панели вместе с отпечатком.
+
+    ``request_ip`` приходит не из списка устройств, а из истории запросов
+    подписки — и только когда её явно попросили (``with_history=True``).
+    """
+
+    hwid: str | None
+    platform: str | None
+    device_model: str | None
+    os_version: str | None
+    user_agent: str | None
+    request_ip: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PanelSnapshot:
+    """Снимок панельных аккаунтов пользователя."""
+
+    first_connected_at: datetime | None
+    devices: tuple[PanelDeviceSnapshot, ...]
+
+
+# Ограничения длины: колонки ``referral_reward_devices`` (user_agent — ``Text``,
+# поэтому там ограничение не схемное, а защита от гигантской строки в ответе
+# панели).
+_FINGERPRINT_LIMITS: dict[str, int] = {
+    'platform': 64,
+    'device_model': 255,
+    'os_version': 128,
+    'user_agent': 4096,
+    'request_ip': 64,
+}
+
+
+def _clean_fingerprint(value: Any, field: str) -> str | None:
+    """Строка без внешних пробелов, обрезанная по размеру колонки.
+
+    Пустая строка и не-строка превращаются в ``None``: «пусто» и «неизвестно»
+    для проверки пересечений — одно и то же, и ``None == None`` совпадением
+    не считается.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        value = str(value)
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    limit = _FINGERPRINT_LIMITS.get(field)
+    if limit is not None and len(cleaned) > limit:
+        cleaned = cleaned[:limit]
+    return cleaned
+
+
+def _first_fingerprint(field: str, *candidates: Any) -> str | None:
+    """Первое непустое значение среди вариантов имени одного и того же поля.
+
+    Панель называет поля по-разному в разных версиях. Откат идёт по уже
+    очищенным значениям: заглушка из одних пробелов не должна перекрывать
+    осмысленный второй ключ.
+    """
+    for candidate in candidates:
+        cleaned = _clean_fingerprint(candidate, field)
+        if cleaned is not None:
+            return cleaned
+    return None
+
+
+def _latest_request_ip(history: Any) -> str | None:
+    """IP самой свежей записи истории запросов подписки.
+
+    Панель отдаёт записи без документированного порядка. Сравнение
+    ``requestAt`` как ISO-строк надёжно для одинакового формата, но формат
+    может отличаться, поэтому сортировка обёрнута в try/except с откатом на
+    последнюю запись списка.
+    """
+    if not isinstance(history, dict):
+        return None
+    records = history.get('records')
+    if not isinstance(records, list) or not records:
+        return None
+
+    latest: Any = None
+    try:
+        latest = max(records, key=lambda record: str(record.get('requestAt') or ''))
+    except Exception:
+        latest = records[-1]
+    if latest is None:
+        latest = records[-1]
+    if not isinstance(latest, dict):
+        return None
+    return _first_fingerprint('request_ip', latest.get('requestIp'), latest.get('request_ip'))
+
+
+async def _collect_panel_devices(
+    api: Any,
+    panel_user_ids: list[int],
+    *,
+    with_history: bool,
+) -> list[PanelDeviceSnapshot]:
+    """Устройства панельных аккаунтов с отпечатком — один проход по панели.
+
+    Устройство без HWID не создаётся: панель не отдаёт его в списке устройств,
+    и строка без HWID нарушила бы ``NOT NULL`` в ``referral_reward_devices``.
+    """
+    devices: list[PanelDeviceSnapshot] = []
+    for panel_user_id in panel_user_ids:
+        response = await api.get_user_devices_all(panel_user_id)
+        request_ip = None
+        if with_history:
+            try:
+                request_ip = _latest_request_ip(await api.get_subscription_request_history(panel_user_id))
+            except Exception as error:
+                # История — необязательное обогащение: без неё награда всё равно
+                # решается, поэтому сбой ручки наружу не пробрасывается.
+                logger.debug(
+                    'Referral connection: request history unavailable',
+                    panel_user_id=panel_user_id,
+                    error=str(error),
+                )
+        # Ответ панели не документирован: не-словарь или отсутствие ``devices``
+        # означает «устройств нет», а не сбой всей проверки.
+        for device in (response.get('devices') if isinstance(response, dict) else None) or []:
+            if not isinstance(device, dict):
+                continue
+            hwid = extract_device_hwid(device)
+            if not hwid:
+                continue
+            devices.append(
+                PanelDeviceSnapshot(
+                    hwid=hwid,
+                    platform=_clean_fingerprint(device.get('platform'), 'platform'),
+                    device_model=_first_fingerprint(
+                        'device_model',
+                        device.get('deviceModel'),
+                        device.get('model'),
+                    ),
+                    os_version=_clean_fingerprint(device.get('osVersion'), 'os_version'),
+                    user_agent=_first_fingerprint(
+                        'user_agent',
+                        device.get('userAgent'),
+                        device.get('user_agent'),
+                    ),
+                    request_ip=request_ip,
+                )
+            )
+    return devices
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectionResult:
     """Итог обработки первого подключения."""
 
@@ -160,25 +311,33 @@ class ReferralConnectionService:
 
         return RemnaWaveService().get_api_client()
 
-    async def _fetch_panel_snapshot(self, panel_user_ids: list[int]) -> tuple[datetime | None, set[str]]:
-        """Вернуть самое раннее ``firstConnectedAt`` и все HWID пользователя.
+    async def _fetch_panel_snapshot(
+        self,
+        panel_user_ids: list[int],
+        *,
+        with_history: bool = False,
+    ) -> PanelSnapshot:
+        """Вернуть самое раннее ``firstConnectedAt`` и устройства с отпечатком.
 
-        Ошибка любого запроса пробрасывается наверх: это временный сбой панели,
-        и событие должно остаться неразрешённым для повтора.
+        ``with_history`` включает запрос истории запросов подписки (нужен только
+        для реферала: IP пригласившего в проверке пересечений не участвует).
+        Ошибка любого запроса пробрасывается наверх, кроме истории: это
+        временный сбой панели, и событие должно остаться неразрешённым для
+        повтора.
         """
         if not panel_user_ids:
-            return None, set()
+            return PanelSnapshot(first_connected_at=None, devices=())
 
         first_connected_at: datetime | None = None
         async with self._panel_client() as api:
-            hwids = await collect_panel_hwids(api, panel_user_ids)
+            devices = await _collect_panel_devices(api, panel_user_ids, with_history=with_history)
             for panel_user_id in panel_user_ids:
                 panel_user = await api.get_user_by_id(panel_user_id)
                 if panel_user is not None:
                     connected_at = getattr(panel_user, 'first_connected_at', None)
                     if connected_at is not None and (first_connected_at is None or connected_at < first_connected_at):
                         first_connected_at = connected_at
-        return first_connected_at, hwids
+        return PanelSnapshot(first_connected_at=first_connected_at, devices=tuple(devices))
 
     # ------------------------------------------------------------- helpers
 
@@ -315,7 +474,10 @@ class ReferralConnectionService:
                 return existing
 
             try:
-                first_connected_at, referee_hwids = await self._fetch_panel_snapshot(collect_panel_user_ids(referee))
+                referee_snapshot = await self._fetch_panel_snapshot(
+                    collect_panel_user_ids(referee),
+                    with_history=True,
+                )
             except Exception as error:
                 logger.warning(
                     'Referral connection check postponed: panel unavailable',
@@ -328,6 +490,9 @@ class ReferralConnectionService:
                     referrer_id=referrer_id,
                     referee_id=referee_id,
                 )
+
+            first_connected_at = referee_snapshot.first_connected_at
+            referee_hwids = {device.hwid for device in referee_snapshot.devices if device.hwid}
 
             now = datetime.now(UTC)
             anchor_created_at = anchor.created_at or now
@@ -393,7 +558,13 @@ class ReferralConnectionService:
                         status='no_target',
                         first_connected_at=first_connected_at,
                     )
-                _, referrer_hwids = await self._fetch_panel_snapshot(collect_panel_user_ids(referrer))
+                # История запросов пригласившего не нужна: сравниваем только
+                # отпечаток нового реферала, поэтому не тратим запросы панели.
+                referrer_snapshot = await self._fetch_panel_snapshot(
+                    collect_panel_user_ids(referrer),
+                    with_history=False,
+                )
+                referrer_hwids = {device.hwid for device in referrer_snapshot.devices if device.hwid}
             except Exception as error:
                 logger.warning(
                     'Referral connection check postponed: referrer panel unavailable',

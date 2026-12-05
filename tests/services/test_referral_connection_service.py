@@ -148,8 +148,26 @@ class _PanelUser:
 
 
 class _PanelApi:
-    def __init__(self, snapshots: dict[int, tuple[datetime | None, list[str]]]) -> None:
+    """Ответы панели по panel_user_id.
+
+    ``snapshots`` — пары ``(first_connected_at, hwids)``, из которых
+    собирается список устройств без отпечатка. ``devices``/``history``
+    переопределяют устройства и историю запросов там, где тесту нужен
+    отпечаток или IP; ``history_error`` имитирует недоступную ручку истории.
+    """
+
+    def __init__(
+        self,
+        snapshots: dict[int, tuple[datetime | None, list[str]]],
+        *,
+        devices: dict[int, list[dict[str, Any]]] | None = None,
+        history: dict[int, dict[str, Any]] | None = None,
+        history_error: Exception | None = None,
+    ) -> None:
         self._snapshots = snapshots
+        self._devices = devices or {}
+        self._history = history or {}
+        self._history_error = history_error
 
     async def get_user_by_id(self, panel_user_id: int) -> _PanelUser | None:
         snapshot = self._snapshots.get(panel_user_id)
@@ -157,10 +175,17 @@ class _PanelApi:
             return None
         return _PanelUser(snapshot[0])
 
-    async def get_user_devices_all(self, panel_user_id: int) -> dict[str, list[dict[str, str]]]:
+    async def get_user_devices_all(self, panel_user_id: int) -> dict[str, list[dict[str, Any]]]:
+        if panel_user_id in self._devices:
+            return {'devices': self._devices[panel_user_id]}
         snapshot = self._snapshots.get(panel_user_id)
         hwids = snapshot[1] if snapshot is not None else []
         return {'devices': [{'hwid': hwid} for hwid in hwids]}
+
+    async def get_subscription_request_history(self, panel_user_id: int) -> dict[str, Any]:
+        if self._history_error is not None:
+            raise self._history_error
+        return self._history.get(panel_user_id, {'total': 0, 'records': []})
 
 
 class _PanelClient:
@@ -174,10 +199,17 @@ class _PanelClient:
         return False
 
 
-def _service(maker, snapshots: dict[int, tuple[datetime | None, list[str]]] | None = None, **kwargs):
+def _service(
+    maker,
+    snapshots: dict[int, tuple[datetime | None, list[str]]] | None = None,
+    *,
+    panel: _PanelApi | None = None,
+    **kwargs,
+):
     if snapshots is None:
         snapshots = {}
-    factory = lambda: _PanelClient(_PanelApi(snapshots))  # noqa: E731
+    api = panel if panel is not None else _PanelApi(snapshots)
+    factory = lambda: _PanelClient(api)  # noqa: E731
     return ReferralConnectionService(session_factory=maker, panel_client_factory=factory, **kwargs)
 
 
