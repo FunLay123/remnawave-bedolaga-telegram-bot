@@ -20,6 +20,10 @@ from app.database.models import Base, ReferralConnectionEvent, ReferralRewardDev
 
 VERSIONS = Path(__file__).resolve().parents[2] / 'migrations/alembic/versions'
 MIGRATION = VERSIONS / '0140_add_referral_connection_bonus.py'
+# Паритет «свежая установка = обновлённая» имеет смысл только на голове цепи:
+# последующие ревизии расширяют ту же таблицу, и метаданные модели описывают
+# именно голову. Список пополняется при появлении новой ревизии над 0140.
+LATER_MIGRATIONS = (VERSIONS / '0141_referral_reward_device_fingerprint.py',)
 
 EVENTS = 'referral_connection_events'
 DEVICES = 'referral_reward_devices'
@@ -38,25 +42,28 @@ EXPECTED_INDEXES = {
 }
 
 
-def _load_migration():
-    spec = importlib.util.spec_from_file_location('migration_0140', MIGRATION)
+def _load_migration(path: Path = MIGRATION, name: str = 'migration_0140'):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
+def _run_upgrade(engine, *, up_to_head: bool = False) -> None:
+    """``up_to_head`` докатывает цепь до головы: так проверяется паритет схемы."""
+    paths = (MIGRATION, *LATER_MIGRATIONS) if up_to_head else (MIGRATION,)
+    for path in paths:
+        module = _load_migration(path, f'{path.stem}_loaded')
+        with engine.begin() as conn:
+            context = MigrationContext.configure(conn)
+            with Operations.context(context):
+                module.upgrade()
+
+
 def _create_referenced_tables(conn) -> None:
     """Минимальная users: на неё смотрят оба FK новых таблиц."""
     conn.execute(sa.text('CREATE TABLE users (id INTEGER PRIMARY KEY)'))
-
-
-def _run_upgrade(engine) -> None:
-    module = _load_migration()
-    with engine.begin() as conn:
-        context = MigrationContext.configure(conn)
-        with Operations.context(context):
-            module.upgrade()
 
 
 def _run_downgrade(engine) -> None:
@@ -161,7 +168,9 @@ def test_upgraded_schema_matches_fresh_install(tmp_path) -> None:
 
         with upgraded.begin() as conn:
             _create_referenced_tables(conn)
-        _run_upgrade(upgraded)
+        # Паритет проверяется на голове цепи: последующие ревизии расширяют ту же
+        # таблицу, и модель описывает именно голову, а не 0140 в отдельности.
+        _run_upgrade(upgraded, up_to_head=True)
 
         fresh_inspector = sa.inspect(fresh)
         upgraded_inspector = sa.inspect(upgraded)
@@ -170,7 +179,9 @@ def test_upgraded_schema_matches_fresh_install(tmp_path) -> None:
             assert _column_names(fresh_inspector, table) == _column_names(upgraded_inspector, table)
             fresh_indexes = _index_names(fresh_inspector, table)
             assert fresh_indexes == _index_names(upgraded_inspector, table)
-            assert fresh_indexes == EXPECTED_INDEXES[table]
+            # Индексы самой 0140 обязаны быть на месте — остальные добавляют
+            # последующие ревизии.
+            assert EXPECTED_INDEXES[table] <= fresh_indexes
     finally:
         fresh.dispose()
         upgraded.dispose()

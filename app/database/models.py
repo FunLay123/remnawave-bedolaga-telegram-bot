@@ -3533,6 +3533,13 @@ class ReferralRewardDevice(Base):
     строки есть ``source``. ``rewarded=False`` оставлен на будущее: сейчас
     пишутся только rewarded-устройства, но уникальность пары
     (referee_id, hwid, source) не должна мешать пометить неудачную попытку.
+
+    HWID генерирует клиент, поэтому Happ и v2RayTun на одном телефоне дают
+    разные HWID и точного совпадения не будет. Отпечаток (IP, платформа,
+    модель, версия ОС) хранится НЕ для блокировки: он лишь позволяет заметить
+    пересечение с уже награждённым рефералом того же пригласившего и
+    сообщить об этом в админ-чат. Награда при совпадении всё равно выдаётся.
+    Колонки nullable: строки бонуса за первую покупку их не заполняют.
     """
 
     __tablename__ = 'referral_reward_devices'
@@ -3540,6 +3547,14 @@ class ReferralRewardDevice(Base):
         Index('uq_referral_reward_devices_referee_hwid_source', 'referee_id', 'hwid', 'source', unique=True),
         Index('ix_referral_reward_devices_referrer_hwid', 'referrer_id', 'hwid'),
         Index('ix_referral_reward_devices_hwid_created', 'hwid', 'created_at'),
+        Index(
+            'ix_referral_reward_devices_referrer_fingerprint',
+            'referrer_id',
+            'platform',
+            'device_model',
+            'os_version',
+        ),
+        Index('ix_referral_reward_devices_referrer_ip', 'referrer_id', 'request_ip'),
     )
 
     id = Column(Integer, primary_key=True)
@@ -3549,6 +3564,13 @@ class ReferralRewardDevice(Base):
     # 'connection' — бонус за первое подключение, 'first_purchase' — за покупку.
     source = Column(String(64), nullable=False)
     rewarded = Column(Boolean, nullable=False, default=True, server_default='true')
+    # Отпечаток устройства на момент награды. Только для расследования
+    # пересечений: ни одно из полей не участвует в решении о награде.
+    request_ip = Column(String(64), nullable=True)
+    platform = Column(String(64), nullable=True)
+    device_model = Column(String(255), nullable=True)
+    os_version = Column(String(128), nullable=True)
+    user_agent = Column(Text, nullable=True)
     created_at = Column(AwareDateTime(), default=func.now())
 
     referrer = relationship('User', foreign_keys=[referrer_id])
