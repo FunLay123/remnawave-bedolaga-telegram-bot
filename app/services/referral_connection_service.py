@@ -16,10 +16,11 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from html import escape as html_escape
 from typing import Any
 
 import structlog
-from sqlalchemy import exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -216,6 +217,13 @@ async def _collect_panel_devices(
                 )
             )
     return devices
+
+
+# Ограничение на текст уведомления: больше десяти строк админам не нужно.
+_FINGERPRINT_MATCH_LIMIT = 10
+# Запас на чтение: одна строка базы может дать и IP, и отпечаток, а сигналы
+# дедуплицируются по паре (реферал, сигнал).
+_FINGERPRINT_MATCH_SCAN_LIMIT = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,6 +426,149 @@ class ReferralConnectionService:
         )
         return result.scalar_one_or_none()
 
+    # ---------------------------------------------------------- fingerprint
+
+    async def _find_fingerprint_matches(
+        self,
+        db: AsyncSession,
+        *,
+        referrer_id: int,
+        referee_id: int,
+        devices: list[PanelDeviceSnapshot],
+    ) -> list[tuple[int, str]]:
+        """Пересечения отпечатка с уже награждёнными рефералами пригласившего.
+
+        Возвращает ``(matched_referee_id, signal)``, где ``signal`` — ``'ip'``
+        или ``'fingerprint'``. Это только сигнал админам: на решение о награде
+        список не влияет, блокировки по IP и отпечатку нет. HWID генерирует
+        клиент, поэтому Happ и v2RayTun на одном телефоне дают разные HWID и
+        точная проверка пересечение не видит.
+
+        Пустые значения не сравниваются никогда: ``NULL`` — это «неизвестно»,
+        а не «совпало», поэтому ``None == None`` совпадением не становится.
+        """
+        ips = {device.request_ip for device in devices if device.request_ip}
+        fingerprints = {
+            (device.platform, device.device_model, device.os_version)
+            for device in devices
+            if device.platform and device.device_model and device.os_version
+        }
+        if not ips and not fingerprints:
+            return []
+
+        # Грубый фильтр в SQL: сравнение с NULL не истинно, поэтому строки без
+        # отпечатка сюда не попадут. Точная проверка — ниже, по значению.
+        conditions = []
+        if ips:
+            conditions.append(ReferralRewardDevice.request_ip.in_(ips))
+        for platform, device_model, os_version in sorted(fingerprints):
+            conditions.append(
+                and_(
+                    ReferralRewardDevice.platform == platform,
+                    ReferralRewardDevice.device_model == device_model,
+                    ReferralRewardDevice.os_version == os_version,
+                )
+            )
+
+        rows = (
+            await db.execute(
+                select(
+                    ReferralRewardDevice.referee_id,
+                    ReferralRewardDevice.request_ip,
+                    ReferralRewardDevice.platform,
+                    ReferralRewardDevice.device_model,
+                    ReferralRewardDevice.os_version,
+                )
+                .where(
+                    ReferralRewardDevice.referrer_id == referrer_id,
+                    ReferralRewardDevice.referee_id != referee_id,
+                    ReferralRewardDevice.rewarded.is_(True),
+                    or_(*conditions),
+                )
+                .order_by(ReferralRewardDevice.id.asc())
+                .limit(_FINGERPRINT_MATCH_SCAN_LIMIT)
+            )
+        ).all()
+
+        matches: list[tuple[int, str]] = []
+        seen: set[tuple[int, str]] = set()
+
+        def _remember(matched_referee_id: Any, signal: str) -> None:
+            key = (int(matched_referee_id), signal)
+            if key in seen or len(matches) >= _FINGERPRINT_MATCH_LIMIT:
+                return
+            seen.add(key)
+            matches.append(key)
+
+        for row in rows:
+            matched_referee_id, row_ip, row_platform, row_model, row_os = row
+            if row_ip and row_ip.strip() in ips:
+                _remember(matched_referee_id, 'ip')
+            if row_platform and row_model and row_os:
+                if (row_platform.strip(), row_model.strip(), row_os.strip()) in fingerprints:
+                    _remember(matched_referee_id, 'fingerprint')
+        return matches
+
+    async def _notify_fingerprint_matches(
+        self,
+        *,
+        referrer_id: int,
+        referee_id: int,
+        matches: list[tuple[int, str]],
+        bot: Any = None,
+    ) -> None:
+        """Best-effort сигнал в админ-чат о совпадении устройства у рефералов.
+
+        Сбой админ-чата не имеет права ничего сломать: награда уже закоммичена.
+        Повторного сообщения по паре не будет: событие терминально, а повторный
+        вызов возвращает сохранённый исход и до награды не доходит.
+        """
+        if not matches:
+            return
+
+        bot = bot if bot is not None else self._bot
+        if bot is None:
+            return
+
+        try:
+            from app.services.admin_notification_service import (
+                AdminNotificationService,
+                NotificationCategory,
+            )
+
+            service = AdminNotificationService(bot)
+            # Выключенный или ненастроенный админ-чат — тихо пропускаем.
+            if not service.is_enabled:
+                return
+            if not service.category_enabled.get(NotificationCategory.PARTNERS, True):
+                return
+
+            # user_agent в текст не попадает: админам достаточно факта
+            # пересечения и пары идентификаторов.
+            signal_labels = {'ip': 'IP', 'fingerprint': 'отпечаток'}
+            signal_text = ', '.join(dict.fromkeys(signal_labels.get(signal, signal) for _rid, signal in matches))
+            lines = [
+                '⚠️ <b>Совпадение устройства у рефералов</b>',
+                '',
+                f'Пригласивший: <code>{html_escape(str(referrer_id))}</code>',
+                f'Новый реферал: <code>{html_escape(str(referee_id))}</code>',
+                f'Сигнал: {html_escape(signal_text)}',
+                '',
+                'Совпало с уже награждёнными:',
+            ]
+            for matched_referee_id, signal in matches:
+                label = signal_labels.get(signal, signal)
+                lines.append(f'• реферал <code>{html_escape(str(matched_referee_id))}</code> — {html_escape(label)}')
+
+            await service.send_admin_notification('\n'.join(lines), category=NotificationCategory.PARTNERS)
+        except Exception as error:
+            logger.warning(
+                'Failed to send referral fingerprint admin notification',
+                referee_id=referee_id,
+                referrer_id=referrer_id,
+                error=str(error),
+            )
+
     # ------------------------------------------------------------- process
 
     async def process_first_connection(self, referee_id: int, *, source: str, bot: Any = None) -> ConnectionResult:
@@ -611,6 +762,28 @@ class ReferralConnectionService:
                         matched_hwid=min(cluster_hwids),
                     )
 
+            # Пересечение отпечатка с уже награждённым рефералом того же
+            # пригласившего — сигнал админам, а не блокировка: HWID генерирует
+            # клиент, поэтому тот же телефон под другим клиентом даёт другой
+            # HWID. Результат считается до коммита, но на решение не влияет,
+            # поэтому и сбой самой проверки не имеет права задержать награду:
+            # без сигнала админам пара всё равно награждается.
+            try:
+                fingerprint_matches = await self._find_fingerprint_matches(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    devices=list(referee_snapshot.devices),
+                )
+            except Exception as error:
+                logger.warning(
+                    'Referral connection fingerprint check skipped',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                    error=str(error),
+                )
+                fingerprint_matches = []
+
             # Лок пригласившего сериализует окно и начисление: два реферала,
             # подключившиеся одновременно, не должны оба увидеть 12 дней.
             if await _lock_user(db, referrer_id) is None:
@@ -690,6 +863,8 @@ class ReferralConnectionService:
             subscription_id = extended.id
             tariff_id = extended.tariff_id
 
+            _recorded_hwids: set[str] = set()
+
             try:
                 db.add(
                     ReferralEarning(
@@ -713,14 +888,25 @@ class ReferralConnectionService:
                         checked_at=now,
                     )
                 )
-                for hwid in sorted(referee_hwids):
+                for device in referee_snapshot.devices:
+                    if not device.hwid or device.hwid in _recorded_hwids:
+                        # Панель не отдаёт устройство без HWID, но ответ бывает
+                        # произвольным: строка без HWID нарушила бы NOT NULL.
+                        # Дубль HWID нарушил бы UNIQUE(referee_id, hwid, source).
+                        continue
+                    _recorded_hwids.add(device.hwid)
                     db.add(
                         ReferralRewardDevice(
                             referrer_id=referrer_id,
                             referee_id=referee_id,
-                            hwid=hwid,
+                            hwid=device.hwid,
                             source='connection',
                             rewarded=True,
+                            request_ip=device.request_ip,
+                            platform=device.platform,
+                            device_model=device.device_model,
+                            os_version=device.os_version,
+                            user_agent=device.user_agent,
                         )
                     )
                 await db.commit()
@@ -772,6 +958,24 @@ class ReferralConnectionService:
                 referrer_id=referrer_id,
                 subscription_id=subscription_id,
             )
+
+        # Сигнал админам — тоже только после коммита и так же best-effort:
+        # падение проверки или телеграма не имеет права отменить уже выданные
+        # дни и вернуть ошибку вместо 'rewarded'.
+        if fingerprint_matches:
+            try:
+                await self._notify_fingerprint_matches(
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                    matches=fingerprint_matches,
+                    bot=bot,
+                )
+            except Exception:
+                logger.exception(
+                    'Failed to notify admins about a shared referral device',
+                    referee_id=referee_id,
+                    referrer_id=referrer_id,
+                )
 
         logger.info(
             'Referral connection bonus rewarded',

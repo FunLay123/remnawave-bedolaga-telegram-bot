@@ -28,6 +28,7 @@ from app.database.models import (
     User,
 )
 from app.services.referral_connection_service import (
+    PanelDeviceSnapshot,
     ReferralConnectionService,
 )
 from app.services.referral_reward_service import (
@@ -949,3 +950,638 @@ async def test_first_purchase_device_blocks_connection_bonus_for_new_account(mon
         assert result.status == 'hwid_match'
         assert result.matched_hwid == 'shared-device'
         assert await _connection_ledger(maker) == []
+
+
+# ------------------------------------------------- device fingerprint storage
+
+_DEVICE_SEQ = [0]
+
+_FINGERPRINT_DEVICE: dict[str, Any] = {
+    'hwid': 'referee-hwid-1',
+    'platform': 'Android',
+    'deviceModel': 'Pixel 8',
+    'osVersion': '15',
+    'userAgent': 'Happ/4.7.1',
+}
+
+_LATEST_IP_HISTORY: list[dict[str, Any]] = [
+    {'requestAt': '2026-12-01T10:00:00Z', 'requestIp': '10.0.0.1'},
+    {'requestAt': '2026-12-05T10:00:00Z', 'requestIp': '10.0.0.2'},
+]
+
+
+async def _add_rewarded_device(
+    maker,
+    *,
+    referee_id: int,
+    hwid: str,
+    platform: str | None = None,
+    device_model: str | None = None,
+    os_version: str | None = None,
+    request_ip: str | None = None,
+    rewarded: bool = True,
+    referrer_id: int = 1,
+) -> None:
+    async with maker() as db:
+        db.add(
+            ReferralRewardDevice(
+                referrer_id=referrer_id,
+                referee_id=referee_id,
+                hwid=hwid,
+                source='connection',
+                rewarded=rewarded,
+                platform=platform,
+                device_model=device_model,
+                os_version=os_version,
+                request_ip=request_ip,
+            )
+        )
+        await db.commit()
+
+
+async def _rewarded_devices(maker) -> list[ReferralRewardDevice]:
+    async with maker() as db:
+        return list((await db.execute(select(ReferralRewardDevice))).scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_reward_device_row_stores_fingerprint(monkeypatch, tmp_path):
+    """Строка награды несёт отпечаток и IP — иначе расследование невозможно."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        panel = _PanelApi(
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-hwid-1'])},
+            devices={200: [dict(_FINGERPRINT_DEVICE)]},
+            history={200: {'records': list(_LATEST_IP_HISTORY)}},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        async with maker() as db:
+            row = (await db.execute(select(ReferralRewardDevice))).scalars().one()
+        assert row.platform == 'Android'
+        assert row.device_model == 'Pixel 8'
+        assert row.os_version == '15'
+        assert row.user_agent == 'Happ/4.7.1'
+        assert row.request_ip == '10.0.0.2'
+
+
+@pytest.mark.asyncio
+async def test_reward_device_row_keeps_nulls_when_panel_has_no_fingerprint(monkeypatch, tmp_path):
+    """Панель отдала только HWID — колонки остаются NULL, а не пустыми строками."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        service = _service(
+            maker,
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-device'])},
+        )
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        row = (await _rewarded_devices(maker))[0]
+        assert row.request_ip is None
+        assert row.platform is None
+        assert row.device_model is None
+        assert row.os_version is None
+        assert row.user_agent is None
+
+
+@pytest.mark.asyncio
+async def test_history_failure_still_rewards_without_ip(monkeypatch, tmp_path):
+    """История запросов — обогащение: её сбой не откладывает награду."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_pair(maker, anchor_created_at=connected - timedelta(days=1))
+        panel = _PanelApi(
+            {100: (None, ['referrer-device']), 200: (connected, ['referee-hwid-1'])},
+            devices={200: [dict(_FINGERPRINT_DEVICE)]},
+            history_error=RuntimeError('history endpoint is down'),
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(2, source='webhook')
+
+        assert result.status == 'rewarded'
+        row = (await _rewarded_devices(maker))[0]
+        assert row.request_ip is None
+        assert row.platform == 'Android'
+
+
+@pytest.mark.asyncio
+async def test_first_purchase_rows_keep_fingerprint_columns_null(monkeypatch, tmp_path):
+    """+10 за первую покупку идёт своим путём и отпечаток не собирает."""
+    import app.database.database as database_module
+    import app.services.remnawave_service as remnawave_module
+
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1, remnawave_id=100), _user(2, 1, remnawave_id=200)])
+            await db.commit()
+
+        class _Api:
+            async def get_user_devices_all(self, panel_user_id: int):
+                return {'devices': [{'hwid': 'purchase-device', 'platform': 'Android'}]}
+
+        class _Client:
+            async def __aenter__(self):
+                return _Api()
+
+            async def __aexit__(self, *args):
+                return False
+
+        monkeypatch.setattr(database_module, 'AsyncSessionLocal', maker)
+        monkeypatch.setattr(
+            remnawave_module,
+            'RemnaWaveService',
+            lambda: type('S', (), {'get_api_client': staticmethod(lambda: _Client())})(),
+        )
+
+        from app.services.referral_purchase_service import (
+            FirstPurchaseResult,
+            record_first_purchase_reward_devices,
+        )
+
+        created = await record_first_purchase_reward_devices(
+            FirstPurchaseResult(status='rewarded', referee_id=2, referrer_id=1, referee_days=10, referrer_days=10)
+        )
+        assert created == 1
+
+        row = (await _rewarded_devices(maker))[0]
+        assert row.source == 'first_purchase'
+        assert row.platform is None
+        assert row.request_ip is None
+        assert row.user_agent is None
+
+
+def _enable_admin_notifications(monkeypatch) -> None:
+    """Админ-чат «настроен»: без этого сервис уведомлений тихо выключается."""
+    monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_ENABLED', True)
+    monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_CHAT_ID', '1')
+
+
+async def _seed_two_referees(maker, *, connected: datetime) -> None:
+    """A с двумя рефералами: B уже награждён, C подключается сейчас."""
+    async with maker() as db:
+        db.add_all(
+            [
+                _user(1, remnawave_id=100),
+                _user(2, 1, remnawave_id=200),
+                _user(5, 1, remnawave_id=500),
+                _sub(11, 1),
+            ]
+        )
+        await db.flush()
+        db.add_all(
+            [
+                _anchor(1, 2, created_at=connected - timedelta(days=5)),
+                _anchor(1, 5, created_at=connected - timedelta(days=1)),
+            ]
+        )
+        await db.commit()
+
+
+async def _seed_rewarded_device(maker, *, referee_id: int, **fingerprint) -> None:
+    """Уже награждённое устройство реферала — источник сигналов пересечения.
+
+    HWID уникален в паре (referee_id, hwid, source): несколько устройств у
+    одного реферала должны получать разные HWID, иначе INSERT падает.
+    """
+    _DEVICE_SEQ[0] += 1
+    async with maker() as db:
+        db.add(
+            ReferralRewardDevice(
+                referrer_id=fingerprint.get('referrer_id', 1),
+                referee_id=referee_id,
+                hwid=f'old-device-{referee_id}-{_DEVICE_SEQ[0]}',
+                source='connection',
+                rewarded=fingerprint.get('rewarded', True),
+                platform=fingerprint.get('platform'),
+                device_model=fingerprint.get('device_model'),
+                os_version=fingerprint.get('os_version'),
+                request_ip=fingerprint.get('request_ip'),
+            )
+        )
+        await db.commit()
+
+
+def _panel_with_device(
+    snapshots: dict[int, tuple[datetime | None, list[str]]],
+    *new_devices: dict[str, Any],
+) -> _PanelApi:
+    """Новые устройства вешаются на последний панельный id в ``snapshots``.
+
+    ``ip`` — не поле панели, а сокращение для записи в истории запросов.
+    """
+    new_panel_id = max(snapshots)
+    history: dict[int, dict[str, Any]] = {}
+    for device in new_devices:
+        ip = device.pop('ip', None)
+        if ip:
+            history[new_panel_id] = {'records': [{'requestAt': '2026-12-05T10:00:00Z', 'requestIp': ip}]}
+    return _PanelApi(snapshots, devices={new_panel_id: list(new_devices)}, history=history)
+
+
+def _snapshot(**fields: Any) -> PanelDeviceSnapshot:
+    values: dict[str, Any] = {
+        'hwid': 'new',
+        'platform': None,
+        'device_model': None,
+        'os_version': None,
+        'user_agent': None,
+        'request_ip': None,
+    }
+    values.update(fields)
+    return PanelDeviceSnapshot(**values)
+
+
+@pytest.mark.asyncio
+async def test_fingerprint_match_notifies_admins_and_still_rewards(monkeypatch, tmp_path):
+    """Совпадение отпечатка — сигнал админам: +3 всё равно выдаются."""
+    import app.services.admin_notification_service as notifications_module
+
+    _pin_settings(monkeypatch)
+    _enable_admin_notifications(monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(notifications_module.AdminNotificationService, 'send_admin_notification', send)
+
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_two_referees(maker, connected=connected)
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            request_ip='10.0.0.2',
+        )
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (connected, [])},
+            {'hwid': 'new-device', 'platform': 'Android', 'deviceModel': 'Pixel 8', 'osVersion': '15'},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(5, source='webhook', bot=object())
+
+        assert result.status == 'rewarded'
+        assert result.days_granted == 3
+        assert len(await _connection_ledger(maker)) == 1
+        send.assert_awaited_once()
+        text = send.await_args.args[0]
+        assert 'Совпадение устройства' in text
+        assert '<code>1</code>' in text  # пригласивший
+        assert '<code>5</code>' in text  # новый реферал
+        assert send.await_args.kwargs['category'] is notifications_module.NotificationCategory.PARTNERS
+
+
+@pytest.mark.asyncio
+async def test_ip_match_alone_is_enough_for_a_notification(monkeypatch, tmp_path):
+    import app.services.admin_notification_service as notifications_module
+
+    _pin_settings(monkeypatch)
+    _enable_admin_notifications(monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(notifications_module.AdminNotificationService, 'send_admin_notification', send)
+
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_two_referees(maker, connected=connected)
+        await _seed_rewarded_device(maker, referee_id=2, request_ip='10.0.0.2')
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (connected, [])},
+            {'hwid': 'new-device', 'ip': '10.0.0.2'},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(5, source='webhook', bot=object())
+
+        assert result.status == 'rewarded'
+        send.assert_awaited_once()
+        assert 'IP' in send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_notification_never_leaks_user_agent(monkeypatch, tmp_path):
+    import app.services.admin_notification_service as notifications_module
+
+    _pin_settings(monkeypatch)
+    _enable_admin_notifications(monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(notifications_module.AdminNotificationService, 'send_admin_notification', send)
+
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_two_referees(maker, connected=connected)
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+        )
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (connected, [])},
+            {
+                'hwid': 'new-device',
+                'platform': 'Android',
+                'deviceModel': 'Pixel 8',
+                'osVersion': '15',
+                'userAgent': 'Happ/4.7.1 <script>alert(1)</script>',
+            },
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        await service.process_first_connection(5, source='webhook', bot=object())
+
+        send.assert_awaited_once()
+        text = send.await_args.args[0]
+        assert 'Happ' not in text
+        assert '<script>' not in text
+
+
+@pytest.mark.asyncio
+async def test_no_notification_for_a_different_fingerprint(monkeypatch, tmp_path):
+    import app.services.admin_notification_service as notifications_module
+
+    _pin_settings(monkeypatch)
+    _enable_admin_notifications(monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(notifications_module.AdminNotificationService, 'send_admin_notification', send)
+
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_two_referees(maker, connected=connected)
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            request_ip='10.0.0.2',
+        )
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (connected, [])},
+            {'hwid': 'new-device', 'platform': 'iOS', 'deviceModel': 'iPhone 15', 'osVersion': '18', 'ip': '10.0.0.3'},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(5, source='webhook', bot=object())
+
+        assert result.status == 'rewarded'
+        send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notification_failure_does_not_turn_reward_into_error(monkeypatch, tmp_path):
+    """Админ-чат упал — награда и терминальный статус уже записаны."""
+    import app.services.admin_notification_service as notifications_module
+
+    _pin_settings(monkeypatch)
+    _enable_admin_notifications(monkeypatch)
+    monkeypatch.setattr(
+        notifications_module.AdminNotificationService,
+        'send_admin_notification',
+        AsyncMock(side_effect=RuntimeError('telegram down')),
+    )
+
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_two_referees(maker, connected=connected)
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+        )
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (connected, [])},
+            {'hwid': 'new-device', 'platform': 'Android', 'deviceModel': 'Pixel 8', 'osVersion': '15'},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(5, source='webhook', bot=object())
+
+        assert result.status == 'rewarded'
+        events = await _events(maker)
+        assert [(event.referee_id, event.status) for event in events] == [(5, 'rewarded')]
+        assert len(await _connection_ledger(maker)) == 1
+
+
+@pytest.mark.asyncio
+async def test_disabled_partners_category_silences_the_notification(monkeypatch, tmp_path):
+    import app.services.admin_notification_service as notifications_module
+
+    _pin_settings(monkeypatch)
+    _enable_admin_notifications(monkeypatch)
+    monkeypatch.setattr(settings, 'ADMIN_NOTIFICATIONS_PARTNERS_ENABLED', False)
+    send = AsyncMock()
+    monkeypatch.setattr(notifications_module.AdminNotificationService, 'send_admin_notification', send)
+
+    async with _database(monkeypatch, tmp_path) as maker:
+        connected = datetime.now(UTC) - timedelta(hours=1)
+        await _seed_two_referees(maker, connected=connected)
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+        )
+        panel = _panel_with_device(
+            {100: (None, ['referrer-device']), 500: (connected, [])},
+            {'hwid': 'new-device', 'platform': 'Android', 'deviceModel': 'Pixel 8', 'osVersion': '15'},
+        )
+        service = _service(maker, panel=panel)
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        result = await service.process_first_connection(5, source='webhook', bot=object())
+
+        assert result.status == 'rewarded'
+        send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_empty_values_never_match(monkeypatch, tmp_path):
+    """``None`` на обеих сторонах — «неизвестно», а не «совпало»."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1), _user(3, 1)])
+            await db.commit()
+        await _seed_rewarded_device(maker, referee_id=2)
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                db,
+                referrer_id=1,
+                referee_id=3,
+                devices=[_snapshot()],
+            )
+
+        assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_partial_fingerprint_never_matches(monkeypatch, tmp_path):
+    """Отпечаток — все три поля: совпадения двух из трёх недостаточно."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1), _user(3, 1)])
+            await db.commit()
+        await _seed_rewarded_device(maker, referee_id=2, platform='Android', device_model='Pixel 8')
+        await _seed_rewarded_device(maker, referee_id=2, platform='Android', os_version='15')
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                db,
+                referrer_id=1,
+                referee_id=3,
+                devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15')],
+            )
+
+        assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_other_referrers_referee_is_not_a_match(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1), _user(3, 1), _user(4, 1)])
+            await db.commit()
+        await _seed_rewarded_device(
+            maker,
+            referee_id=4,
+            referrer_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            request_ip='10.0.0.2',
+        )
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                db,
+                referrer_id=1,
+                referee_id=3,
+                devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15', request_ip='10.0.0.2')],
+            )
+
+        assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_current_referee_is_excluded_from_matches(monkeypatch, tmp_path):
+    """Своя же строка не считается пересечением: иначе сигнал был бы вечным."""
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1)])
+            await db.commit()
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            request_ip='10.0.0.2',
+        )
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                db,
+                referrer_id=1,
+                referee_id=2,
+                devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15', request_ip='10.0.0.2')],
+            )
+
+        assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_unrewarded_rows_are_not_matched(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1), _user(3, 1)])
+            await db.commit()
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            rewarded=False,
+        )
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                db,
+                referrer_id=1,
+                referee_id=3,
+                devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15')],
+            )
+
+        assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_no_devices_make_no_query(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(db, referrer_id=1, referee_id=2, devices=[])
+        assert matches == []
+
+
+@pytest.mark.asyncio
+async def test_both_signals_are_reported_separately(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    async with _database(monkeypatch, tmp_path) as maker:
+        async with maker() as db:
+            db.add_all([_user(1), _user(2, 1), _user(3, 1)])
+            await db.commit()
+        await _seed_rewarded_device(
+            maker,
+            referee_id=2,
+            platform='Android',
+            device_model='Pixel 8',
+            os_version='15',
+            request_ip='10.0.0.2',
+        )
+
+        service = _service(maker)
+        async with maker() as db:
+            matches = await service._find_fingerprint_matches(
+                db,
+                referrer_id=1,
+                referee_id=3,
+                devices=[_snapshot(platform='Android', device_model='Pixel 8', os_version='15', request_ip='10.0.0.2')],
+            )
+
+        assert set(matches) == {(2, 'ip'), (2, 'fingerprint')}
