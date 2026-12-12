@@ -308,6 +308,10 @@ TRIAL_EXPIRED_BALANCE = '<tg-emoji emoji-id="5276288708054624909">💰</tg-emoji
 
 TRIAL_NOTIFICATION_TYPE = 'trial_expired'
 
+# Строка предложения локализуется целиком: format_days_declension для fa/zh/ua
+# возвращает русские формы и смешивал языки внутри одной карточки.
+TRIAL_OFFER_LINE_DEFAULT = '{days} дней — <b>{price}</b>'
+
 
 def _trial_expired_default_text() -> str:
     """Русский запасной текст карточки завершения пробного периода."""
@@ -1384,15 +1388,16 @@ class MonitoringService:
         баланс и кнопка понятнее выдуманного нуля. Настоящая скидка 100% даёт
         ``0`` и остаётся строкой предложения.
         """
-        from app.utils.formatters import format_days_declension
-
         balance = settings.format_price(int(getattr(user, 'balance_kopeks', 0) or 0))
         offer_line = ''
         price_label = ''
         if price_kopeks is not None:
             price_label = settings.format_price(price_kopeks)
-            period_label = format_days_declension(TRIAL_OFFER_PERIOD_DAYS, getattr(user, 'language', 'ru'))
-            offer_line = f'\n{TRIAL_EXPIRED_BULLET} {period_label} — <b>{price_label}</b>'
+            period_line = texts.t(
+                'TRIAL_EXPIRED_OFFER_LINE',
+                TRIAL_OFFER_LINE_DEFAULT,
+            ).format(days=TRIAL_OFFER_PERIOD_DAYS, price=price_label)
+            offer_line = f'\n{TRIAL_EXPIRED_BULLET} {period_line}'
 
         message = texts.t('TRIAL_EXPIRED', _trial_expired_default_text()).format(
             offer_line=offer_line,
@@ -2814,8 +2819,8 @@ class MonitoringService:
                 'autopay_short': (
                     '\n⚠️ <b>Подписка{tariff_label} истекает через {days_text}</b>\n\n'
                     'До <b>{end_date}</b>\n'
-                    'Автоплатёж включён · баланс <b>{balance}</b> · нужно <b>{required}</b>\n\n'
-                    'Пополните баланс — продление пройдёт автоматически.\n'
+                    'На балансе <b>{balance}</b>, для автопродления нужно <b>{required}</b> — средств недостаточно.\n\n'
+                    'Продлите подписку вручную кнопкой ниже, чтобы сохранить доступ.\n'
                 ),
             }
             message = texts.t(expiring_template_key(state), defaults[state]).format(

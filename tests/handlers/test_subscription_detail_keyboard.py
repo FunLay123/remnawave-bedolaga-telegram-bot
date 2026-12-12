@@ -149,6 +149,39 @@ async def test_show_subscription_detail_writes_active_subscription_id_to_fsm(
 
 
 @pytest.mark.anyio('asyncio')
+async def test_show_subscription_detail_uses_client_trial_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Общий status_display — админский («Тестовая»), карточка пользователя — «Пробная»."""
+    subscription = SimpleNamespace(
+        id=5,
+        actual_status='active',
+        is_trial=True,
+        status_display='🎯 Тестовая',
+        tariff=SimpleNamespace(name='Пробный'),
+        traffic_limit_gb=10,
+        traffic_used_gb=0.0,
+        device_limit=1,
+        end_date=None,
+        subscription_url=None,
+    )
+    monkeypatch.setattr(my_subscriptions, 'get_subscription_by_id_for_user', AsyncMock(return_value=subscription))
+
+    state = SimpleNamespace(update_data=AsyncMock())
+    callback = SimpleNamespace(
+        data='sm:5',
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+    )
+
+    await show_subscription_detail(callback, SimpleNamespace(id=1, language='ru'), SimpleNamespace(), state)
+
+    text = callback.message.edit_text.await_args.args[0]
+    assert '🎯 Пробная' in text
+    assert 'Тестовая' not in text
+
+
+@pytest.mark.anyio('asyncio')
 async def test_show_subscription_detail_does_not_write_fsm_on_idor_miss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

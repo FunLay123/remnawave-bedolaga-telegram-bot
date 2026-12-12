@@ -239,7 +239,11 @@ async def show_subscription_detail(
         traffic = f'{used} / {subscription.traffic_limit_gb} ГБ'
 
     end_date = format_local_datetime(subscription.end_date, '%d.%m.%Y %H:%M') if subscription.end_date else '—'
+    # Общий status_display остаётся админским («Тестовая»); пользователю в карточке
+    # показываем привычную подпись «Пробная».
     status = subscription.status_display
+    if getattr(subscription, 'is_trial', False) and subscription.actual_status in {'active', 'trial'}:
+        status = '🎯 Пробная'
 
     text = (
         f'📋 <b>{tariff_name}</b>\n\n'

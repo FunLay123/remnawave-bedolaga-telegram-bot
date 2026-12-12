@@ -219,7 +219,7 @@ async def test_expiring_autopay_ok_uses_ok_template_and_hides_topup(monkeypatch)
     assert buttons['subscription_extend'].text == 'Продлить подписку'
 
 
-async def test_expiring_autopay_short_uses_short_template_and_topup_primary(monkeypatch):
+async def test_expiring_autopay_short_uses_short_template_and_single_renew_button(monkeypatch):
     texts = _RecordingTexts()
     result, bot = await _send_expiring(
         monkeypatch,
@@ -234,6 +234,23 @@ async def test_expiring_autopay_short_uses_short_template_and_topup_primary(monk
     assert set(buttons) == {'subscription_extend'}
     assert buttons['subscription_extend'].style == 'primary'
     assert buttons['subscription_extend'].text == 'Продлить подписку'
+
+
+async def test_expiring_autopay_short_explains_shortfall_and_manual_renewal(monkeypatch):
+    result, bot = await _send_expiring(
+        monkeypatch,
+        user=_expiring_user(0),
+        subscription=_expiring_subscription(autopay_enabled=True),
+        texts_stub=get_texts('ru'),
+    )
+
+    assert result is True
+    text = bot.send_message.await_args.kwargs['text']
+    assert 'средств недостаточно' in text
+    assert 'Продлите подписку вручную' in text
+    assert 'Пополните баланс' not in text
+    button = _single_button(bot)
+    assert button.callback_data == 'subscription_extend'
 
 
 _EMOJI_IN_BODY_RE = re.compile(r'<tg-emoji|[📅💳💰⚠️⏰✅⛔📊📱]')
@@ -733,6 +750,27 @@ def test_trial_expired_card_keeps_a_real_zero_price(monkeypatch):
 
     assert '30 дней — <b>0 ₽</b>' in message
     assert 'Ваш баланс — <b>0 ₽</b>' in message
+
+
+@pytest.mark.parametrize(
+    ('language', 'expected'),
+    [
+        ('ru', '30 дней — <b>150 ₽</b>'),
+        ('en', '30 days — <b>150 ₽</b>'),
+        ('ua', '30 днів — <b>150 ₽</b>'),
+        ('fa', '30 روز — <b>150 ₽</b>'),
+        ('zh', '30天 — <b>150 ₽</b>'),
+    ],
+)
+def test_trial_expired_offer_line_is_localized(language, expected):
+    """Строка срока не собирается русским склонением для fa/ua/zh."""
+    service = MonitoringService.__new__(MonitoringService)
+    user = SimpleNamespace(language=language, balance_kopeks=0)
+
+    message, _keyboard = service._build_trial_expired_card(get_texts(language), user, 15000)
+
+    assert expected in message
+    assert '5307554373457440075' in message
 
 
 @pytest.mark.parametrize(('multi_tariff', 'label'), [(False, 'Моя подписка'), (True, 'Мои подписки')])

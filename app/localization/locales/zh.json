@@ -1619,6 +1619,7 @@
   "TRIAL_CHANNEL_UNSUBSCRIBED": "\n🚫<b>访问已暂停</b>\n\n我们未找到您对我们频道的订阅，因此试用订阅已禁用。\n\n请订阅频道并点击“{check_button}”以恢复访问。",
   "TRIAL_ENDING_SOON": "\n⏰ <b>试用期{tariff_label}将于 {end_date} 结束</b>\n\n请订阅以保持访问。\n",
   "TRIAL_EXPIRED": "\n<tg-emoji emoji-id=\"5206508932742269444\">☔</tg-emoji> <b>试用期已结束</b>\n感谢您试用 Asteria <tg-emoji emoji-id=\"5296372434692234934\">❤️</tg-emoji>\n\n────────────────\n\n如需继续使用，请订阅。\n{offer_line}\n<tg-emoji emoji-id=\"5276288708054624909\">💰</tg-emoji> 您的余额 — <b>{balance}</b>\n",
+  "TRIAL_EXPIRED_OFFER_LINE": "{days}天 — <b>{price}</b>",
   "TRIAL_INACTIVE_1H": "⏳<b>已经过去1小时，仍未连接</b>\n\n如果遇到困难—打开说明并按照步骤操作。我们随时准备提供帮助！",
   "TRIAL_INACTIVE_24H": "⏳<b>试用开始已过24小时</b>\n\n我们未检测到您订阅的流量。请查看说明或联系支持—我们将帮助您连接！",
   "TRIAL_SERVER_DEFAULT_NAME": "🎯测试服务器",

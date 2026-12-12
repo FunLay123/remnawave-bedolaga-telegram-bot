@@ -2811,14 +2811,14 @@ class Subscription(Base):
             return '🔴 Истекла'
         if actual_status == 'active':
             if self.is_trial:
-                return '🎯 Пробная'
+                return '🎯 Тестовая'
             return '🟢 Активна'
         if actual_status == 'disabled':
             return '⚫ Отключена'
         if actual_status == 'limited':
             return '⚠️ Трафик исчерпан'
         if actual_status == 'trial':
-            return '🎯 Пробная'
+            return '🎯 Тестовая'
 
         return '❓ Неизвестно'
 
