@@ -88,6 +88,9 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# Local agent plans (не коммитить!)
+/docs/superpowers/plans/
+
 # Local overrides (не коммитить!)
 docker-compose.override.yml
 .env
