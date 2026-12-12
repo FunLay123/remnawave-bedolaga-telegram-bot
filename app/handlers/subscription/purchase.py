@@ -954,7 +954,7 @@ async def activate_trial(
             charged_amount = await charge_trial_activation_if_required(
                 db,
                 db_user,
-                description='Активация триала через бота',
+                description='Активация пробного периода через бота',
             )
         except TrialPaymentInsufficientFunds as error:
             rollback_success = await rollback_trial_subscription_activation(db, subscription)
@@ -963,7 +963,7 @@ async def activate_trial(
                 await callback.answer(
                     texts.t(
                         'TRIAL_ROLLBACK_FAILED',
-                        'Не удалось отменить активацию триала. Попробуйте позже.',
+                        'Не удалось отменить активацию пробного периода. Попробуйте позже.',
                     ),
                     show_alert=True,
                 )
@@ -978,7 +978,7 @@ async def activate_trial(
             missing_label = settings.format_price(error.missing_amount, round_kopeks=False)
             message = texts.t(
                 'TRIAL_PAYMENT_INSUFFICIENT_FUNDS',
-                '⚠️ Недостаточно средств для активации триала.\n'
+                '⚠️ Недостаточно средств для активации пробного периода.\n'
                 'Необходимо: {required}\nНа балансе: {balance}\n'
                 'Не хватает: {missing}\n\nПополните баланс и попробуйте снова.',
             ).format(
@@ -1004,7 +1004,7 @@ async def activate_trial(
                 await callback.answer(
                     texts.t(
                         'TRIAL_ROLLBACK_FAILED',
-                        'Не удалось отменить активацию триала. Попробуйте позже.',
+                        'Не удалось отменить активацию пробного периода. Попробуйте позже.',
                     ),
                     show_alert=True,
                 )
@@ -1013,7 +1013,7 @@ async def activate_trial(
             await callback.answer(
                 texts.t(
                     'TRIAL_PAYMENT_FAILED',
-                    'Не удалось списать средства для активации триала. Попробуйте позже.',
+                    'Не удалось списать средства для активации пробного периода. Попробуйте позже.',
                 ),
                 show_alert=True,
             )
@@ -1032,22 +1032,22 @@ async def activate_trial(
                 db_user,
                 subscription,
                 charged_amount,
-                refund_description='Возврат оплаты за активацию триала через бота',
+                refund_description='Возврат оплаты за активацию пробного периода через бота',
             )
             if not revert_result.subscription_rolled_back:
                 failure_text = texts.t(
                     'TRIAL_ROLLBACK_FAILED',
-                    'Не удалось отменить активацию триала после ошибки списания. Свяжитесь с поддержкой и попробуйте позже.',
+                    'Не удалось отменить активацию пробного периода после ошибки списания. Свяжитесь с поддержкой и попробуйте позже.',
                 )
             elif charged_amount > 0 and not revert_result.refunded:
                 failure_text = texts.t(
                     'TRIAL_REFUND_FAILED',
-                    'Не удалось вернуть оплату за активацию триала. Немедленно свяжитесь с поддержкой.',
+                    'Не удалось вернуть оплату за активацию пробного периода. Немедленно свяжитесь с поддержкой.',
                 )
             else:
                 failure_text = texts.t(
                     'TRIAL_PROVISIONING_FAILED',
-                    'Не удалось завершить активацию триала. Средства возвращены на баланс. Попробуйте позже.',
+                    'Не удалось завершить активацию пробного периода. Средства возвращены на баланс. Попробуйте позже.',
                 )
 
             await _edit_message_text_or_caption(
@@ -1068,22 +1068,22 @@ async def activate_trial(
                 db_user,
                 subscription,
                 charged_amount,
-                refund_description='Возврат оплаты за активацию триала через бота',
+                refund_description='Возврат оплаты за активацию пробного периода через бота',
             )
             if not revert_result.subscription_rolled_back:
                 failure_text = texts.t(
                     'TRIAL_ROLLBACK_FAILED',
-                    'Не удалось отменить активацию триала после ошибки списания. Свяжитесь с поддержкой и попробуйте позже.',
+                    'Не удалось отменить активацию пробного периода после ошибки списания. Свяжитесь с поддержкой и попробуйте позже.',
                 )
             elif charged_amount > 0 and not revert_result.refunded:
                 failure_text = texts.t(
                     'TRIAL_REFUND_FAILED',
-                    'Не удалось вернуть оплату за активацию триала. Немедленно свяжитесь с поддержкой.',
+                    'Не удалось вернуть оплату за активацию пробного периода. Немедленно свяжитесь с поддержкой.',
                 )
             else:
                 failure_text = texts.t(
                     'TRIAL_PROVISIONING_FAILED',
-                    'Не удалось завершить активацию триала. Средства возвращены на баланс. Попробуйте позже.',
+                    'Не удалось завершить активацию пробного периода. Средства возвращены на баланс. Попробуйте позже.',
                 )
 
             await _edit_message_text_or_caption(
@@ -1118,7 +1118,7 @@ async def activate_trial(
                     'Не удалось обновить главное меню после активации триала',
                     error=ui_error,
                 )
-            await callback.answer(texts.t('TRIAL_ACTIVATED_TOAST', 'Триал активирован'))
+            await callback.answer(texts.t('TRIAL_ACTIVATED_TOAST', 'Пробный период активирован'))
             return
 
         subscription_link = get_display_subscription_link(subscription)
@@ -1305,22 +1305,22 @@ async def activate_trial(
                 db_user,
                 subscription,
                 charged_amount,
-                refund_description='Возврат оплаты за активацию триала через бота',
+                refund_description='Возврат оплаты за активацию пробного периода через бота',
             )
             if not revert_result.subscription_rolled_back:
                 failure_text = texts.t(
                     'TRIAL_ROLLBACK_FAILED',
-                    'Не удалось отменить активацию триала после ошибки списания. Свяжитесь с поддержкой и попробуйте позже.',
+                    'Не удалось отменить активацию пробного периода после ошибки списания. Свяжитесь с поддержкой и попробуйте позже.',
                 )
             elif charged_amount > 0 and not revert_result.refunded:
                 failure_text = texts.t(
                     'TRIAL_REFUND_FAILED',
-                    'Не удалось вернуть оплату за активацию триала. Немедленно свяжитесь с поддержкой.',
+                    'Не удалось вернуть оплату за активацию пробного периода. Немедленно свяжитесь с поддержкой.',
                 )
             else:
                 failure_text = texts.t(
                     'TRIAL_PROVISIONING_FAILED',
-                    'Не удалось завершить активацию триала. Средства возвращены на баланс. Попробуйте позже.',
+                    'Не удалось завершить активацию пробного периода. Средства возвращены на баланс. Попробуйте позже.',
                 )
 
         await _edit_message_text_or_caption(
@@ -1332,7 +1332,7 @@ async def activate_trial(
         return
 
     if from_referral:
-        toast_text = 'Триал активирован'
+        toast_text = 'Пробный период активирован'
         try:
             # Кнопка CTA могла пережить переключение схемы: перерисовывать экран
             # в days-only в levels/legacy нельзя.
@@ -3559,7 +3559,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
 
     trial_price_kopeks = get_trial_activation_charge_amount()
     if trial_price_kopeks <= 0:
-        await callback.answer('❌ Ошибка: триал бесплатный', show_alert=True)
+        await callback.answer('❌ Ошибка: пробный период бесплатный', show_alert=True)
         return
 
     user_balance_kopeks = getattr(db_user, 'balance_kopeks', 0) or 0
@@ -3688,7 +3688,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
                 db,
                 db_user,
                 trial_price_kopeks,
-                texts.t('TRIAL_REFUND_DESCRIPTION', 'Возврат за неудачную активацию триала'),
+                texts.t('TRIAL_REFUND_DESCRIPTION', 'Возврат за неудачную активацию пробного периода'),
                 transaction_type=TransactionType.REFUND,
             )
             await db.refresh(db_user)
@@ -3696,7 +3696,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
             await callback.message.edit_text(
                 texts.t(
                     'TRIAL_PROVISIONING_FAILED',
-                    'Не удалось завершить активацию триала. Средства возвращены на баланс.',
+                    'Не удалось завершить активацию пробного периода. Средства возвращены на баланс.',
                 ),
                 reply_markup=get_back_keyboard(db_user.language),
             )
@@ -3716,7 +3716,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
                 db,
                 db_user,
                 trial_price_kopeks,
-                texts.t('TRIAL_REFUND_DESCRIPTION', 'Возврат за неудачную активацию триала'),
+                texts.t('TRIAL_REFUND_DESCRIPTION', 'Возврат за неудачную активацию пробного периода'),
                 transaction_type=TransactionType.REFUND,
             )
             await db.refresh(db_user)
@@ -3724,7 +3724,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
             await callback.message.edit_text(
                 texts.t(
                     'TRIAL_PROVISIONING_FAILED',
-                    'Не удалось завершить активацию триала. Средства возвращены на баланс.',
+                    'Не удалось завершить активацию пробного периода. Средства возвращены на баланс.',
                 ),
                 reply_markup=get_back_keyboard(db_user.language),
             )
@@ -3831,7 +3831,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
                 db,
                 db_user,
                 trial_price_kopeks,
-                texts.t('TRIAL_REFUND_DESCRIPTION', 'Возврат за неудачную активацию триала'),
+                texts.t('TRIAL_REFUND_DESCRIPTION', 'Возврат за неудачную активацию пробного периода'),
                 transaction_type=TransactionType.REFUND,
             )
             await db.refresh(db_user)
@@ -3843,7 +3843,7 @@ async def handle_trial_pay_with_balance(callback: types.CallbackQuery, db_user: 
         await callback.message.edit_text(
             texts.t(
                 'TRIAL_ACTIVATION_ERROR',
-                '❌ Произошла ошибка при активации триала. Средства возвращены на баланс.',
+                '❌ Произошла ошибка при активации пробного периода. Средства возвращены на баланс.',
             ),
             reply_markup=get_back_keyboard(db_user.language),
         )
@@ -3969,7 +3969,7 @@ async def handle_trial_payment_method(callback: types.CallbackQuery, db_user: Us
 
     trial_price_kopeks = get_trial_activation_charge_amount()
     if trial_price_kopeks <= 0:
-        await callback.answer('❌ Ошибка: триал бесплатный', show_alert=True)
+        await callback.answer('❌ Ошибка: пробный период бесплатный', show_alert=True)
         return
 
     # Определяем метод оплаты

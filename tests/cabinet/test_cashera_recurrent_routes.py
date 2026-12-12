@@ -206,12 +206,12 @@ async def test_purchase_gated_and_maps_errors(monkeypatch, user):
     monkeypatch.setattr(
         cashera_module,
         'purchase_tariff_with_cashera_recurring',
-        AsyncMock(side_effect=ValueError('Оформление через Cashera недоступно для триальной подписки')),
+        AsyncMock(side_effect=ValueError('Оформление через Cashera недоступно для пробной подписки')),
     )
     with pytest.raises(HTTPException) as exc:
         await route.purchase_with_cashera_recurrent(tariff_id=5, user=user, db=object())
     assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
-    assert 'триальной' in exc.value.detail
+    assert 'пробной' in exc.value.detail
 
 
 async def test_purchase_returns_payment_url_and_subscription(monkeypatch, user):

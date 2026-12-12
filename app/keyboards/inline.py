@@ -775,7 +775,7 @@ def get_main_menu_keyboard(
 
     trial_cta = trial_available and not has_active_subscription
     if trial_cta:
-        connect_text = 'Активировать триал'
+        connect_text = 'Активировать пробный период'
         connect_callback = 'trial_activate_menu'
     else:
         connect_text = 'Подключиться'
@@ -1184,7 +1184,7 @@ def get_subscription_keyboard(
             keyboard.append(
                 [
                     InlineKeyboardButton(
-                        text='Активировать триал',
+                        text='Активировать пробный период',
                         callback_data='trial_activate_menu',
                         icon_custom_emoji_id='5084923566848213749',
                         style='primary',

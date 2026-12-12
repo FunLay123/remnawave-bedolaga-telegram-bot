@@ -299,8 +299,8 @@ async def get_subscription_info_text(subscription, texts, db_user, db: AsyncSess
     subscription_url = getattr(subscription, 'subscription_url', None) or 'Генерируется...'
 
     if subscription.is_trial:
-        status_text = '🎁 Тестовая'
-        type_text = 'Триал'
+        status_text = '🎁 Пробная'
+        type_text = 'Пробный период'
     else:
         if subscription.is_active:
             status_text = '✅ Оплачена'

@@ -160,7 +160,7 @@ async def get_servers_display_names(squad_uuids: list[str]) -> str:
 
         if not server_names:
             if len(squad_uuids) == 1:
-                return '🎯 Тестовый сервер'
+                return '🎯 Сервер пробного периода'
             return f'{len(squad_uuids)} стран'
 
         if len(server_names) > 6:
@@ -172,7 +172,7 @@ async def get_servers_display_names(squad_uuids: list[str]) -> str:
     except Exception as e:
         logger.error('Ошибка получения названий серверов', error=e)
         if len(squad_uuids) == 1:
-            return '🎯 Тестовый сервер'
+            return '🎯 Сервер пробного периода'
         return f'{len(squad_uuids)} стран'
 
 

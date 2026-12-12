@@ -37,6 +37,28 @@ class TestBuildHtml:
 
         assert html == '<h4>Заголовок</h4><hr/><p>первая<br>вторая</p>'
 
+    def test_divider_can_follow_the_second_header_line(self):
+        """Карточка завершения пробного периода: заголовок, благодарность, <hr/>."""
+        text = (
+            '\n<tg-emoji emoji-id="5206508932742269444">☔</tg-emoji> <b>Пробный период завершён</b>\n'
+            'Спасибо, что попробовали Asteria <tg-emoji emoji-id="5296372434692234934">❤️</tg-emoji>\n\n'
+            '────────────────\n\n'
+            'Для продолжения использования оформите подписку.\n\n'
+            '<tg-emoji emoji-id="5307554373457440075">⚪️</tg-emoji> 30 дней — <b>150 ₽</b>\n'
+            '<tg-emoji emoji-id="5276288708054624909">💰</tg-emoji> Ваш баланс — <b>0 ₽</b>\n'
+        )
+
+        html = build_notification_rich_html(text, divider_after_line=2)
+
+        assert html == (
+            '<h4><tg-emoji emoji-id="5206508932742269444">☔</tg-emoji> <b>Пробный период завершён</b></h4>'
+            '<p>Спасибо, что попробовали Asteria <tg-emoji emoji-id="5296372434692234934">❤️</tg-emoji></p>'
+            '<hr/>'
+            '<p>Для продолжения использования оформите подписку.</p>'
+            '<p><tg-emoji emoji-id="5307554373457440075">⚪️</tg-emoji> 30 дней — <b>150 ₽</b><br>'
+            '<tg-emoji emoji-id="5276288708054624909">💰</tg-emoji> Ваш баланс — <b>0 ₽</b></p>'
+        )
+
     def test_lone_line_stays_paragraph_without_heading(self):
         """Заголовок без содержимого под ним — это уже не заголовок."""
         assert build_notification_rich_html('Баланс пополнен') == '<p>Баланс пополнен</p>'
@@ -104,6 +126,15 @@ class TestSend:
         assert sent is True
         html = bot.send_rich_message.await_args.kwargs['rich_message'].html
         assert html == '<h4>Подписка истекает</h4><hr/><p>Продлите её</p>'
+
+    async def test_divider_position_is_passed_to_the_builder(self):
+        bot = AsyncMock()
+        text = '\nЗаголовок\nвторая\n\n────────────────\n\nтело'
+
+        await try_send_rich_notification(bot, 42, text, divider_after_line=2)
+
+        html = bot.send_rich_message.await_args.kwargs['rich_message'].html
+        assert html == '<h4>Заголовок</h4><p>вторая</p><hr/><p>тело</p>'
 
     async def test_disabled_setting_falls_back(self, monkeypatch):
         monkeypatch.setattr(settings, 'USER_NOTIFICATIONS_RICH_ENABLED', False, raising=False)

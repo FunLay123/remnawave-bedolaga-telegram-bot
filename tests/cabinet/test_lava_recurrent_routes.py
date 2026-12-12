@@ -204,12 +204,12 @@ async def test_purchase_gated_and_maps_errors(monkeypatch, user):
     monkeypatch.setattr(
         lava_module,
         'purchase_tariff_with_lava_recurring',
-        AsyncMock(side_effect=ValueError('Оформление через Lava недоступно для триальной подписки')),
+        AsyncMock(side_effect=ValueError('Оформление через Lava недоступно для пробной подписки')),
     )
     with pytest.raises(HTTPException) as exc:
         await route.purchase_with_lava_recurrent(tariff_id=5, user=user, db=object())
     assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
-    assert 'триальной' in exc.value.detail
+    assert 'пробной' in exc.value.detail
 
 
 async def test_purchase_returns_payment_url_and_subscription(monkeypatch, user):

@@ -234,11 +234,11 @@ async def process_promocode(message: types.Message, db_user: User, state: FSMCon
             ),
             'trial_subscription_exists': texts.t(
                 'PROMOCODE_TRIAL_SUBSCRIPTION_EXISTS',
-                '❌ У вас уже есть подписка, поэтому триал-промокод применить нельзя.',
+                '❌ У вас уже есть подписка, поэтому промокод на пробный период применить нельзя.',
             ),
             'trial_provisioning_failed': texts.t(
                 'PROMOCODE_TRIAL_PROVISIONING_FAILED',
-                '❌ Не удалось выдать триал прямо сейчас. Попробуйте позже.',
+                '❌ Не удалось выдать пробный период прямо сейчас. Попробуйте позже.',
             ),
             'server_error': texts.ERROR,
         }

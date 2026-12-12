@@ -649,7 +649,7 @@ async def test_purchase_rejects_trial_and_foreign_tariff(monkeypatch):
 
         subscription.is_trial = True
         await db.commit()
-        with pytest.raises(ValueError, match='триальной'):
+        with pytest.raises(ValueError, match='пробной'):
             await purchase_tariff_with_lava_recurring(db, user=user, tariff=tariff)
 
         subscription.is_trial = False

@@ -82,7 +82,7 @@ def test_no_subscription_screen_has_trial_cta_and_back():
     assert 'https://t.me/bot?start=ref_ABC123' not in text
 
     rows = keyboard.inline_keyboard
-    assert rows[0][0].text == 'Начать триал'
+    assert rows[0][0].text == 'Начать пробный период'
     assert rows[0][0].callback_data == 'referral_start_trial'
     assert rows[0][0].style == 'primary'
     assert rows[0][0].icon_custom_emoji_id == '5314310000531766389'
@@ -120,7 +120,7 @@ def test_terms_block_uses_referral_settings(monkeypatch):
         trial_available=False,
     )
 
-    assert '+7 дней к триалу другу' in text
+    assert '+7 дней к пробному периоду друга' in text
     assert '+21 день вам и другу' in text
     assert 'за первую покупку от 60 дней' in text
 
@@ -262,10 +262,10 @@ def test_zero_bonus_terms_are_omitted(monkeypatch, trial_bonus, purchase_bonus):
 
     assert '+0 дней' not in text
     if trial_bonus == 0:
-        assert 'к триалу другу' not in text
+        assert 'к пробному периоду друга' not in text
     else:
         assert f'+{trial_bonus} ' in text
-        assert 'к триалу другу' in text
+        assert 'к пробному периоду друга' in text
     if purchase_bonus == 0:
         assert 'вам и другу' not in text
         assert 'за первую покупку' not in text

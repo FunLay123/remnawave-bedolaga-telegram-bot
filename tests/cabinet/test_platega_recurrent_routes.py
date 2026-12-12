@@ -473,7 +473,7 @@ async def test_purchase_value_error_maps_to_400(monkeypatch, user):
     tariff = SimpleNamespace(id=5, name='Стандарт', is_daily=False, is_active=True)
 
     async def fake_purchase(db, *, user, tariff):
-        raise ValueError('СБП-оформление недоступно для триальной подписки — оплатите с баланса')
+        raise ValueError('СБП-оформление недоступно для пробной подписки — оплатите с баланса')
 
     monkeypatch.setattr('app.database.crud.tariff.get_tariff_by_id', AsyncMock(return_value=tariff))
     monkeypatch.setattr('app.services.payment.platega.purchase_tariff_with_sbp_recurring', fake_purchase)
@@ -482,4 +482,4 @@ async def test_purchase_value_error_maps_to_400(monkeypatch, user):
         await route.purchase_with_platega_recurrent(tariff_id=5, user=user, db=AsyncMock())
 
     assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
-    assert 'триальной' in exc_info.value.detail
+    assert 'пробной' in exc_info.value.detail

@@ -1197,7 +1197,7 @@ async def purchase_tariff_with_sbp_recurring(
 
     if subscription is not None:
         if getattr(subscription, 'is_trial', False):
-            raise ValueError('СБП-оформление недоступно для триальной подписки — оплатите с баланса')
+            raise ValueError('СБП-оформление недоступно для пробной подписки — оплатите с баланса')
         # DISABLED чардж не оживит (extend_subscription активирует только
         # EXPIRED/LIMITED) — деньги списались бы без выдачи доступа. PENDING —
         # чужой незавершённый платёжный флоу (миниапп-ордер), не влезаем.

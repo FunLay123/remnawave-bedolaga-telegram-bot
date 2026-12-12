@@ -301,7 +301,7 @@ async def _handle_trial_payment(
                 db,
                 user,
                 amount_kopeks,
-                'Возврат за неудачную активацию триала',
+                'Возврат за неудачную активацию пробного периода',
                 transaction_type=TransactionType.REFUND,
             )
             await message.answer(

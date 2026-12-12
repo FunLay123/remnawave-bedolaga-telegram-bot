@@ -275,7 +275,7 @@ def _rich_status_label(texts, actual_status: str, is_trial: bool) -> str:
     if actual_status == 'pending':
         return texts.t('MAIN_MENU_RICH_STATUS_PENDING', '⏳ Ожидает')
     if is_trial or actual_status == 'trial':
-        return texts.t('MAIN_MENU_RICH_STATUS_TRIAL', '🎁 Тестовая')
+        return texts.t('MAIN_MENU_RICH_STATUS_TRIAL', '🎁 Пробная')
     if actual_status == 'active':
         return texts.t('MAIN_MENU_RICH_STATUS_ACTIVE', '🟢 Активна')
     return texts.t('SUB_STATUS_UNKNOWN', '❓ Неизвестно')
@@ -510,7 +510,7 @@ def _connect_url(subscription) -> str:
 
 
 def _trial_offer_link(user: User, texts) -> str:
-    """Ссылка «Активировать триал» для нового юзера без использованного триала.
+    """Ссылка «Активировать пробный период» для нового юзера без использованного пробного периода.
 
     Бесплатный триал — диплинк t.me/<bot>?start=trial (обрабатывается в
     start.py: активация + перерисовка меню с новой подпиской). Платный триал
@@ -536,7 +536,7 @@ def _trial_offer_link(user: User, texts) -> str:
     if not url:
         return ''
 
-    label = _rich_text(texts.t('MAIN_MENU_RICH_TRIAL_BUTTON', '🚀 Активировать триал'))
+    label = _rich_text(texts.t('MAIN_MENU_RICH_TRIAL_BUTTON', '🚀 Активировать пробный период'))
     return f'<a href="{html.escape(url, quote=True)}"><b>{label}</b></a>'
 
 
@@ -615,7 +615,7 @@ def _minimal_status_line(subscription, texts, is_daily_tariff: bool) -> str:
             'MAIN_MENU_MIN_LIMITED', '<tg-emoji emoji-id="5359415772844152891">⚠️</tg-emoji> Трафик исчерпан'
         )
     elif getattr(subscription, 'is_trial', False) or actual_status == 'trial':
-        label = texts.t('MAIN_MENU_MIN_TRIAL', '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Тестовая')
+        label = texts.t('MAIN_MENU_MIN_TRIAL', '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Пробная')
     elif actual_status == 'active':
         label = texts.t('MAIN_MENU_MIN_ACTIVE', '<tg-emoji emoji-id="5359415772844152891">✅</tg-emoji> Активна')
     else:

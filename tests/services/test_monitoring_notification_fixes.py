@@ -18,9 +18,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest
+from sqlalchemy import select
 from structlog.testing import capture_logs
 
 from app.config import settings
+from app.database.crud.user import get_user_by_id
 from app.database.models import (
     PromoGroup,
     ServerSquad,
@@ -31,7 +33,8 @@ from app.database.models import (
     server_squad_promo_groups,
     tariff_promo_groups,
 )
-from app.services import monitoring_service as ms
+from app.localization.texts import get_texts
+from app.services import monitoring_service as ms, pricing_engine as pricing_engine_module
 from app.services.monitoring_service import MonitoringService
 from app.services.notification_settings_service import NotificationSettingsService
 from tests.fixtures.sqlite_memory import memory_session
@@ -107,6 +110,86 @@ def _assert_promo_groups_loaded(user: User) -> None:
     assert user.promo_group is None  # legacy-связь в этом сценарии не заполнена
 
 
+async def _seed_trial_offer(
+    db,
+    *,
+    end_date: datetime,
+    standard_active: bool = True,
+    discount_percent: int = 0,
+    extra_active_tariff: bool = False,
+) -> None:
+    """Пробная подписка на выключенном тарифе и доступный тариф для покупки."""
+    db.add(User(id=9, telegram_id=9009, first_name='Иван', language='ru', status='active', balance_kopeks=0))
+    db.add(PromoGroup(id=3, name='Льготная', priority=10, period_discounts={'30': discount_percent}))
+    db.add(UserPromoGroup(user_id=9, promo_group_id=3, assigned_by='test'))
+    db.add(
+        Tariff(
+            id=6,
+            name='Пробный',
+            description='',
+            is_active=False,
+            traffic_limit_gb=10,
+            device_limit=1,
+            allowed_squads=['sq'],
+            period_prices={'30': 1},
+            display_order=1,
+        )
+    )
+    db.add(
+        Tariff(
+            id=7,
+            name='Стартовый',
+            description='',
+            is_active=standard_active,
+            traffic_limit_gb=50,
+            device_limit=3,
+            allowed_squads=['sq'],
+            period_prices={'30': 15_000, '60': 30_000, '90': 45_000},
+            display_order=2,
+        )
+    )
+    if extra_active_tariff:
+        db.add(
+            Tariff(
+                id=8,
+                name='Второй',
+                description='',
+                is_active=True,
+                traffic_limit_gb=50,
+                device_limit=3,
+                allowed_squads=['sq'],
+                period_prices={'30': 20_000},
+                display_order=3,
+            )
+        )
+    await db.flush()
+    db.add(
+        Subscription(
+            id=8,
+            remnawave_short_id='s8',
+            user_id=9,
+            status='expired',
+            is_trial=True,
+            start_date=end_date - timedelta(days=30),
+            end_date=end_date,
+            traffic_limit_gb=10,
+            traffic_used_gb=0.0,
+            device_limit=1,
+            tariff_id=6,
+            autopay_period_days=30,
+            connected_squads=['sq'],
+        )
+    )
+    await db.commit()
+    db.expunge_all()
+
+
+async def _load_trial_case(db):
+    user = await get_user_by_id(db, 9)
+    subscription = (await db.execute(select(Subscription).where(Subscription.id == 8))).scalar_one()
+    return user, subscription
+
+
 @pytest.mark.asyncio
 async def test_expiring_query_eager_loads_promo_groups_and_prices_renewal(monkeypatch):
     """``_get_expiring_paid_subscriptions`` -> ``_resolve_renewal_cost_kopeks``.
@@ -131,6 +214,116 @@ async def test_expiring_query_eager_loads_promo_groups_and_prices_renewal(monkey
 
     assert price_kopeks == EXPECTED_DISCOUNTED_PRICE
     assert price_kopeks != settings.PRICE_30_DAYS
+
+
+# ── Пробное предложение: цена покупки, а не цена пробного тарифа ────────────
+
+
+@pytest.mark.asyncio
+async def test_trial_offer_is_omitted_in_classic_mode(monkeypatch):
+    monkeypatch.setattr(settings, 'SALES_MODE', 'classic')
+    service = MonitoringService(bot=object())
+
+    price_kopeks = await service._resolve_trial_offer_kopeks(
+        object(),
+        SimpleNamespace(id=9, promo_group_id=None),
+    )
+
+    assert price_kopeks is None
+
+
+@pytest.mark.asyncio
+async def test_trial_offer_uses_purchasable_tariff_and_shows_30_day_price(monkeypatch):
+    monkeypatch.setattr(settings, 'SALES_MODE', 'tariffs')
+    now = datetime.now(UTC)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed_trial_offer(db, end_date=now - timedelta(hours=1))
+        user, subscription = await _load_trial_case(db)
+        service = MonitoringService(bot=object())
+
+        price_kopeks = await service._resolve_expired_notification_price_kopeks(db, subscription, user)
+        message, keyboard = service._build_trial_expired_card(get_texts('ru'), user, price_kopeks)
+
+    assert price_kopeks == 15_000
+    assert '30 дней — <b>150 ₽</b>' in message
+    assert 'Ваш баланс — <b>0 ₽</b>' in message
+    assert keyboard.inline_keyboard[0][0].callback_data == 'menu_buy'
+
+
+@pytest.mark.asyncio
+async def test_trial_offer_applies_promo_group_discount(monkeypatch):
+    monkeypatch.setattr(settings, 'SALES_MODE', 'tariffs')
+    now = datetime.now(UTC)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed_trial_offer(db, end_date=now - timedelta(hours=1), discount_percent=10)
+        user, subscription = await _load_trial_case(db)
+        service = MonitoringService(bot=object())
+
+        price_kopeks = await service._resolve_expired_notification_price_kopeks(db, subscription, user)
+        message, _keyboard = service._build_trial_expired_card(get_texts('ru'), user, price_kopeks)
+
+    assert price_kopeks == 13_500
+    assert '30 дней — <b>135 ₽</b>' in message
+
+
+@pytest.mark.asyncio
+async def test_trial_offer_omits_price_when_no_purchasable_tariff(monkeypatch):
+    monkeypatch.setattr(settings, 'SALES_MODE', 'tariffs')
+    now = datetime.now(UTC)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed_trial_offer(db, end_date=now - timedelta(hours=1), standard_active=False)
+        user, subscription = await _load_trial_case(db)
+        service = MonitoringService(bot=object())
+
+        price_kopeks = await service._resolve_expired_notification_price_kopeks(db, subscription, user)
+        message, _keyboard = service._build_trial_expired_card(get_texts('ru'), user, price_kopeks)
+
+    assert price_kopeks is None
+    assert '30 дней —' not in message
+    assert 'Ваш баланс — <b>0 ₽</b>' in message
+
+
+@pytest.mark.asyncio
+async def test_trial_offer_omits_price_when_offer_is_ambiguous(monkeypatch):
+    monkeypatch.setattr(settings, 'SALES_MODE', 'tariffs')
+    now = datetime.now(UTC)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed_trial_offer(db, end_date=now - timedelta(hours=1), extra_active_tariff=True)
+        user, subscription = await _load_trial_case(db)
+        service = MonitoringService(bot=object())
+
+        price_kopeks = await service._resolve_expired_notification_price_kopeks(db, subscription, user)
+        message, _keyboard = service._build_trial_expired_card(get_texts('ru'), user, price_kopeks)
+
+    assert price_kopeks is None
+    assert '30 дней —' not in message
+
+
+@pytest.mark.asyncio
+async def test_trial_offer_omits_price_when_calculation_fails(monkeypatch):
+    monkeypatch.setattr(settings, 'SALES_MODE', 'tariffs')
+    monkeypatch.setattr(
+        pricing_engine_module.pricing_engine,
+        'calculate_tariff_purchase_price',
+        AsyncMock(side_effect=RuntimeError('pricing down')),
+    )
+    now = datetime.now(UTC)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        await _seed_trial_offer(db, end_date=now - timedelta(hours=1))
+        user, subscription = await _load_trial_case(db)
+        service = MonitoringService(bot=object())
+
+        price_kopeks = await service._resolve_expired_notification_price_kopeks(db, subscription, user)
+        message, _keyboard = service._build_trial_expired_card(get_texts('ru'), user, price_kopeks)
+
+    assert price_kopeks is None
+    assert '30 дней —' not in message
+    assert 'Ваш баланс — <b>0 ₽</b>' in message
 
 
 @pytest.mark.asyncio

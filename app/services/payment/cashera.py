@@ -1159,7 +1159,7 @@ async def purchase_tariff_with_cashera_recurring(db: AsyncSession, *, user: Any,
 
     if subscription is not None:
         if getattr(subscription, 'is_trial', False):
-            raise ValueError('Оформление через Cashera недоступно для триальной подписки — оплатите с баланса')
+            raise ValueError('Оформление через Cashera недоступно для пробной подписки — оплатите с баланса')
         if subscription.status in ('disabled', 'pending'):
             raise ValueError('Оформление через Cashera недоступно для этой подписки — оплатите с баланса')
 

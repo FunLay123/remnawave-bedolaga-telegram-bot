@@ -423,7 +423,7 @@ async def start_trial_from_referral(
         )
         try:
             await callback.answer(
-                'Проверьте «Мою подписку» — триал мог уже активироваться.',
+                'Проверьте «Мою подписку» — пробный период мог уже активироваться.',
                 show_alert=True,
             )
         except Exception as answer_error:

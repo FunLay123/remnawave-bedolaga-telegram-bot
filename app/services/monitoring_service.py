@@ -297,6 +297,40 @@ def _tariff_label_for(subscription) -> str:
     return ''
 
 
+# Пробное предложение всегда считается за 30 дней — ровно тот срок, который
+# называет карточка завершения пробного периода.
+TRIAL_OFFER_PERIOD_DAYS = 30
+
+TRIAL_EXPIRED_UMBRELLA = '<tg-emoji emoji-id="5206508932742269444">☔</tg-emoji>'
+TRIAL_EXPIRED_HEART = '<tg-emoji emoji-id="5296372434692234934">❤️</tg-emoji>'
+TRIAL_EXPIRED_BULLET = '<tg-emoji emoji-id="5307554373457440075">⚪️</tg-emoji>'
+TRIAL_EXPIRED_BALANCE = '<tg-emoji emoji-id="5276288708054624909">💰</tg-emoji>'
+
+TRIAL_NOTIFICATION_TYPE = 'trial_expired'
+
+
+def _trial_expired_default_text() -> str:
+    """Русский запасной текст карточки завершения пробного периода."""
+    return (
+        f'\n{TRIAL_EXPIRED_UMBRELLA} <b>Пробный период завершён</b>\n'
+        f'Спасибо, что попробовали Asteria {TRIAL_EXPIRED_HEART}\n\n'
+        '────────────────\n\n'
+        'Для продолжения использования оформите подписку.\n'
+        '{offer_line}\n'
+        f'{TRIAL_EXPIRED_BALANCE} Ваш баланс — <b>{{balance}}</b>\n'
+    )
+
+
+def build_trial_renew_button(texts):
+    """Единственная кнопка пробных карточек: действующий путь покупки."""
+    return build_miniapp_or_callback_button(
+        text=texts.t('BTN_RENEW_SUBSCRIPTION', 'Продлить подписку'),
+        callback_data='menu_buy',
+        style='primary',
+        icon_custom_emoji_id='5334552404736104314',
+    )
+
+
 def build_traffic_warning_keyboard(texts):
     """Кнопки предупреждения о трафике: докупка — главное действие."""
     from aiogram.types import InlineKeyboardMarkup
@@ -384,6 +418,7 @@ class MonitoringService:
         parse_mode: str | None = 'HTML',
         user: User | None = None,
         notification_type: str | None = None,
+        divider_after_line: int = 1,
     ) -> NotificationDeliveryResult:
         """Отправляет сообщение, добавляя логотип, и возвращает типизированный исход.
 
@@ -419,6 +454,7 @@ class MonitoringService:
                 keyboard=reply_markup,
                 with_logo=settings.ENABLE_LOGO_MODE,
                 timeout=settings.MONITORING_NOTIFICATION_SEND_TIMEOUT,
+                divider_after_line=divider_after_line,
             )
         except TimeoutError:
             logger.warning(
@@ -496,6 +532,7 @@ class MonitoringService:
         parse_mode: str | None = 'HTML',
         user: User | None = None,
         notification_type: str | None = None,
+        divider_after_line: int = 1,
     ):
         """Compatibility wrapper: return the aiogram ``Message`` (or ``None``)."""
         result = await self._send_message_with_logo_result(
@@ -505,6 +542,7 @@ class MonitoringService:
             parse_mode=parse_mode,
             user=user,
             notification_type=notification_type,
+            divider_after_line=divider_after_line,
         )
         return result.message
 
@@ -919,7 +957,7 @@ class MonitoringService:
                     continue
 
                 tariff_name = subscription.tariff.name if getattr(subscription, 'tariff', None) else None
-                price_kopeks = await self._resolve_renewal_cost_kopeks(db, subscription, user)
+                price_kopeks = await self._resolve_expired_notification_price_kopeks(db, subscription, user)
                 await self._deliver_expired_notification_attempt(
                     db,
                     user,
@@ -1020,7 +1058,7 @@ class MonitoringService:
                 )
                 skip_notify = skip_notify or other_active.scalar_one_or_none() is not None
             if not skip_notify:
-                price_kopeks = await self._resolve_renewal_cost_kopeks(db, subscription, user)
+                price_kopeks = await self._resolve_expired_notification_price_kopeks(db, subscription, user)
                 await self._send_initial_expired_notification(
                     db,
                     user,
@@ -1285,6 +1323,87 @@ class MonitoringService:
                 error=str(error),
             )
             return max(0, int(getattr(settings, 'PRICE_30_DAYS', 0) or 0))
+
+    async def _resolve_trial_offer_kopeks(self, db: AsyncSession, user: User) -> int | None:
+        """Цена покупки после пробного периода — та же, что на экране покупки.
+
+        Пробный тариф намеренно скрыт из продажи, поэтому его собственную цену
+        (в тестовых данных 1 копейка) здесь не используем. Берём единственный
+        доступный тариф с покупаемым сроком 30 дней и считаем его цену тем же
+        движком и с теми же параметрами, что экран покупки: без доплат за
+        устройства пробного тарифа.
+        """
+        if not settings.is_tariffs_mode():
+            return None
+
+        try:
+            from app.database.crud.tariff import get_tariffs_for_user
+            from app.services.pricing_engine import pricing_engine
+
+            promo_group_id = getattr(user, 'promo_group_id', None)
+            tariffs = await get_tariffs_for_user(db, promo_group_id)
+            candidates = [
+                tariff
+                for tariff in tariffs
+                if TRIAL_OFFER_PERIOD_DAYS in tariff.get_purchasable_periods()
+                and tariff.has_configured_price_for_period(TRIAL_OFFER_PERIOD_DAYS)
+            ]
+            if len(candidates) != 1:
+                return None
+
+            pricing = await pricing_engine.calculate_tariff_purchase_price(
+                candidates[0],
+                TRIAL_OFFER_PERIOD_DAYS,
+                user=user,
+            )
+            # Ноль — законный итог скидки 100%; отсутствие предложения — это None.
+            return max(0, int(pricing.final_total))
+        except Exception as error:
+            logger.warning(
+                'Не удалось рассчитать цену предложения после пробного периода',
+                user_id=getattr(user, 'id', None),
+                error=str(error),
+            )
+            return None
+
+    async def _resolve_expired_notification_price_kopeks(
+        self,
+        db: AsyncSession,
+        subscription: Subscription,
+        user: User,
+    ) -> int | None:
+        """Цена для карточки истёкшей подписки: пробная и платная — разными путями."""
+        if getattr(subscription, 'is_trial', False):
+            return await self._resolve_trial_offer_kopeks(db, user)
+        return await self._resolve_renewal_cost_kopeks(db, subscription, user)
+
+    def _build_trial_expired_card(self, texts, user: User, price_kopeks: int | None):
+        """Текст и клавиатура карточки завершения пробного периода.
+
+        Строку цены не показываем, если однозначного предложения нет: пустой
+        баланс и кнопка понятнее выдуманного нуля. Настоящая скидка 100% даёт
+        ``0`` и остаётся строкой предложения.
+        """
+        from app.utils.formatters import format_days_declension
+
+        balance = settings.format_price(int(getattr(user, 'balance_kopeks', 0) or 0))
+        offer_line = ''
+        price_label = ''
+        if price_kopeks is not None:
+            price_label = settings.format_price(price_kopeks)
+            period_label = format_days_declension(TRIAL_OFFER_PERIOD_DAYS, getattr(user, 'language', 'ru'))
+            offer_line = f'\n{TRIAL_EXPIRED_BULLET} {period_label} — <b>{price_label}</b>'
+
+        message = texts.t('TRIAL_EXPIRED', _trial_expired_default_text()).format(
+            offer_line=offer_line,
+            balance=balance,
+            # Старые внешние локали могли сохранить {price}; не даём им упасть.
+            price=price_label,
+        )
+        from aiogram.types import InlineKeyboardMarkup
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[build_trial_renew_button(texts)]])
+        return message, keyboard
 
     async def _check_expiring_subscriptions(self, db: AsyncSession):
         if not NotificationSettingsService.are_notifications_globally_enabled():
@@ -2449,44 +2568,49 @@ class MonitoringService:
                 )
                 return NotificationDeliveryStatus.SENT if delivered else NotificationDeliveryStatus.FAILED
             texts = get_texts(getattr(user, 'language', 'ru'))
-            price = int(price_kopeks) if price_kopeks is not None else int(getattr(settings, 'PRICE_30_DAYS', 0) or 0)
-            tariff_label = ''
-            if settings.is_multi_tariff_enabled():
-                name = tariff_name or (subscription.tariff.name if getattr(subscription, 'tariff', None) else None)
-                if name:
-                    tariff_label = f' «{name}»'
-            message = texts.t(
-                'SUBSCRIPTION_EXPIRED',
-                '⛔ <b>Подписка{tariff_label} закончилась</b>\n\n'
-                'Баланс <b>{balance}</b> · продление <b>{price}</b>\n\n'
-                'Продлите подписку, чтобы снова подключиться.',
-            ).format(
-                balance=settings.format_price(int(getattr(user, 'balance_kopeks', 0) or 0)),
-                price=settings.format_price(price),
-                tariff_label=tariff_label,
-            )
+            is_trial = bool(getattr(subscription, 'is_trial', False))
+            if is_trial:
+                message, keyboard = self._build_trial_expired_card(texts, user, price_kopeks)
+                notification_type = TRIAL_NOTIFICATION_TYPE
+                divider_after_line = 2
+            else:
+                price = (
+                    int(price_kopeks)
+                    if price_kopeks is not None
+                    else int(getattr(settings, 'PRICE_30_DAYS', 0) or 0)
+                )
+                tariff_label = ''
+                if settings.is_multi_tariff_enabled():
+                    name = tariff_name or (subscription.tariff.name if getattr(subscription, 'tariff', None) else None)
+                    if name:
+                        tariff_label = f' «{name}»'
+                message = texts.t(
+                    'SUBSCRIPTION_EXPIRED',
+                    '⛔ <b>Подписка{tariff_label} закончилась</b>\n\n'
+                    'Баланс <b>{balance}</b> · продление <b>{price}</b>\n\n'
+                    'Продлите подписку, чтобы снова подключиться.',
+                ).format(
+                    balance=settings.format_price(int(getattr(user, 'balance_kopeks', 0) or 0)),
+                    price=settings.format_price(price),
+                    tariff_label=tariff_label,
+                )
 
-            from aiogram.types import InlineKeyboardMarkup
+                from aiogram.types import InlineKeyboardMarkup
 
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        build_subscription_extend_button(
-                            texts.t('SUBSCRIPTION_EXTEND', 'Продлить подписку'),
-                            subscription.id,
-                            style='primary',
-                            icon_custom_emoji_id='5334552404736104314',
-                        )
-                    ],
-                    [
-                        build_miniapp_or_callback_button(
-                            text=texts.t('BALANCE_TOPUP', 'Пополнить баланс'),
-                            callback_data='balance_topup',
-                            icon_custom_emoji_id='5258500422393415126',
-                        )
-                    ],
-                ]
-            )
+                keyboard = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            build_subscription_extend_button(
+                                texts.t('BTN_RENEW_SUBSCRIPTION', 'Продлить подписку'),
+                                subscription.id,
+                                style='primary',
+                                icon_custom_emoji_id='5334552404736104314',
+                            )
+                        ],
+                    ]
+                )
+                notification_type = None
+                divider_after_line = 1
 
             result = await self._send_message_with_logo_result(
                 chat_id=user.telegram_id,
@@ -2494,6 +2618,8 @@ class MonitoringService:
                 parse_mode='HTML',
                 reply_markup=keyboard,
                 user=user,
+                notification_type=notification_type,
+                divider_after_line=divider_after_line,
             )
             return result.status
 
@@ -2705,38 +2831,16 @@ class MonitoringService:
 
             from aiogram.types import InlineKeyboardMarkup
 
-            sub_btn_text = texts.t(
-                'MY_SUBSCRIPTIONS_BUTTON' if settings.is_multi_tariff_enabled() else 'MY_SUBSCRIPTION_BUTTON',
-                'Мои подписки' if settings.is_multi_tariff_enabled() else 'Моя подписка',
-            )
-            renew_primary = state in {'autopay_off', 'autopay_ok'}
-            topup_primary = state == 'autopay_short'
-
             renew_button = build_subscription_extend_button(
                 texts.t('BTN_RENEW_SUBSCRIPTION', 'Продлить подписку'),
                 subscription.id,
-                style='primary' if renew_primary else None,
+                style='primary',
                 icon_custom_emoji_id='5334552404736104314',
             )
-            topup_button = build_miniapp_or_callback_button(
-                text=texts.t('BTN_TOPUP_BALANCE', 'Пополнить баланс'),
-                callback_data='balance_topup',
-                style='primary' if topup_primary else None,
-                icon_custom_emoji_id='5258500422393415126',
-            )
-            sub_button = build_miniapp_or_callback_button(
-                text=sub_btn_text,
-                callback_data='menu_subscription',
-                icon_custom_emoji_id='5431374840332302296',
-            )
-
-            if state == 'autopay_ok':
-                rows = [[renew_button], [sub_button]]
-            elif state == 'autopay_short':
-                rows = [[topup_button], [renew_button], [sub_button]]
-            else:
-                rows = [[renew_button], [topup_button], [sub_button]]
-            keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+            # Одно действие на карточку: продление конкретной подписки. Пополнение
+            # и «Моя подписка» остаются в обычных меню и в отдельном сообщении
+            # об ошибке автоплатежа, где пополнение — действительно главный шаг.
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[renew_button]])
 
             await self._send_message_with_logo(
                 chat_id=user.telegram_id,
@@ -2774,56 +2878,23 @@ class MonitoringService:
                     notification_type=NotificationType.WINBACK_TRIAL_ENDING,
                     context={},
                 )
-            # Текст обещает цену «за 30 дней», поэтому и считаем ровно 30 дней,
-            # а не период автоплатежа подписки.
-            try:
-                from app.services.pricing_engine import pricing_engine
-
-                pricing = await pricing_engine.calculate_renewal_price(db, subscription, 30, user=user)
-                price_kopeks = max(0, int(pricing.final_total))
-            except Exception as error:
-                logger.warning(
-                    'Не удалось рассчитать цену для trial-ending, используем PRICE_30_DAYS',
-                    subscription_id=getattr(subscription, 'id', None),
-                    user_id=getattr(user, 'id', None),
-                    error=str(error),
-                )
-                price_kopeks = max(0, int(getattr(settings, 'PRICE_30_DAYS', 0) or 0))
             texts = get_texts(getattr(user, 'language', 'ru'))
             tariff_label = _tariff_label_for(subscription)
             message = texts.t(
                 'TRIAL_ENDING_SOON',
-                '\n⏰ <b>Тестовый период{tariff_label} закончится {end_date}</b>\n\n'
-                'Тариф <b>{price} за 30 дней</b> · баланс <b>{balance}</b>\n\n'
+                '\n⏰ <b>Пробный период{tariff_label} закончится {end_date}</b>\n\n'
                 'Оформите подписку, чтобы доступ не отключился.\n',
             ).format(
                 end_date=format_local_datetime(subscription.end_date, '%d.%m.%Y %H:%M'),
-                price=settings.format_price(price_kopeks),
-                balance=settings.format_price(int(getattr(user, 'balance_kopeks', 0) or 0)),
                 tariff_label=tariff_label,
+                # Старые внешние локали могли оставить эти плейсхолдеры.
+                price='',
+                balance='',
             )
 
             from aiogram.types import InlineKeyboardMarkup
 
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        build_miniapp_or_callback_button(
-                            text='💎 Купить подписку',
-                            callback_data='menu_buy',
-                            style='primary',
-                            icon_custom_emoji_id='5334552404736104314',
-                        )
-                    ],
-                    [
-                        build_miniapp_or_callback_button(
-                            text='💰 Пополнить баланс',
-                            callback_data='balance_topup',
-                            icon_custom_emoji_id='5258500422393415126',
-                        )
-                    ],
-                ]
-            )
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[build_trial_renew_button(texts)]])
 
             await self._send_message_with_logo(
                 chat_id=user.telegram_id,
@@ -2865,7 +2936,7 @@ class MonitoringService:
                 'TRIAL_CHANNEL_UNSUBSCRIBED',
                 (
                     '🚫 <b>Доступ приостановлен</b>\n\n'
-                    'Мы не нашли вашу подписку на наш канал, поэтому тестовая подписка отключена.\n\n'
+                    'Мы не нашли вашу подписку на наш канал, поэтому пробная подписка отключена.\n\n'
                     'Подпишитесь на канал и нажмите «{check_button}», чтобы вернуть доступ.'
                 ),
             )
@@ -2938,6 +3009,20 @@ class MonitoringService:
                     context={'end_date': format_local_datetime(subscription.end_date, '%d.%m.%Y %H:%M')},
                 )
             texts = get_texts(getattr(user, 'language', 'ru'))
+            if getattr(subscription, 'is_trial', False):
+                price_kopeks = await self._resolve_trial_offer_kopeks(db, user)
+                message, keyboard = self._build_trial_expired_card(texts, user, price_kopeks)
+                await self._send_message_with_logo(
+                    chat_id=user.telegram_id,
+                    text=message,
+                    parse_mode='HTML',
+                    reply_markup=keyboard,
+                    user=user,
+                    notification_type=TRIAL_NOTIFICATION_TYPE,
+                    divider_after_line=2,
+                )
+                return True
+
             tariff = getattr(subscription, 'tariff', None)
             tariff_label = ''
             if settings.is_multi_tariff_enabled() and tariff:
@@ -2961,30 +3046,16 @@ class MonitoringService:
                 tariff_label=tariff_label,
             )
 
-            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+            from aiogram.types import InlineKeyboardMarkup
 
             keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
                         build_subscription_extend_button(
-                            texts.t('SUBSCRIPTION_EXTEND', 'Продлить подписку'),
+                            texts.t('BTN_RENEW_SUBSCRIPTION', 'Продлить подписку'),
                             subscription.id,
                             style='primary',
                             icon_custom_emoji_id='5334552404736104314',
-                        )
-                    ],
-                    [
-                        build_miniapp_or_callback_button(
-                            text=texts.t('BALANCE_TOPUP', 'Пополнить баланс'),
-                            callback_data='balance_topup',
-                            icon_custom_emoji_id='5258500422393415126',
-                        )
-                    ],
-                    [
-                        InlineKeyboardButton(
-                            text=texts.t('SUPPORT_BUTTON', 'Поддержка'),
-                            callback_data='menu_support',
-                            icon_custom_emoji_id='5988023995125993550',
                         )
                     ],
                 ]

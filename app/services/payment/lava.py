@@ -1258,7 +1258,7 @@ async def purchase_tariff_with_lava_recurring(
 
     if subscription is not None:
         if getattr(subscription, 'is_trial', False):
-            raise ValueError('Оформление через Lava недоступно для триальной подписки — оплатите с баланса')
+            raise ValueError('Оформление через Lava недоступно для пробной подписки — оплатите с баланса')
         if subscription.status in ('disabled', 'pending'):
             raise ValueError('Оформление через Lava недоступно для этой подписки — оплатите с баланса')
 

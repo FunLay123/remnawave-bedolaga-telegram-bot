@@ -1495,7 +1495,7 @@ async def activate_trial(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f'Insufficient balance. Need {price_kopeks / 100:.2f} RUB',
             )
-        trial_description = 'Активация триальной подписки'
+        trial_description = 'Активация пробного периода'
         success = await subtract_user_balance(
             db,
             user,

@@ -4018,7 +4018,7 @@ async def activate_subscription_trial_endpoint(
             user,
             subscription,
             charged_amount,
-            refund_description='Возврат оплаты за активацию триала в мини-приложении',
+            refund_description='Возврат оплаты за активацию пробного периода в мини-приложении',
         )
         if not revert_result.subscription_rolled_back:
             raise HTTPException(
@@ -4053,7 +4053,7 @@ async def activate_subscription_trial_endpoint(
             user,
             subscription,
             charged_amount,
-            refund_description='Возврат оплаты за активацию триала в мини-приложении',
+            refund_description='Возврат оплаты за активацию пробного периода в мини-приложении',
         )
         if not revert_result.subscription_rolled_back:
             raise HTTPException(

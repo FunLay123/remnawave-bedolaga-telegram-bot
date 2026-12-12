@@ -80,7 +80,7 @@ async def _reply_not_eligible(callback: types.CallbackQuery, language: str):
     """Reply that user is not eligible to play."""
     texts = get_texts(language)
     await callback.answer(
-        texts.t('CONTEST_NOT_ELIGIBLE', 'Игры доступны только с активной или триальной подпиской.'),
+        texts.t('CONTEST_NOT_ELIGIBLE', 'Игры доступны только с активной или пробной подпиской.'),
         show_alert=True,
     )
 
@@ -151,7 +151,7 @@ async def open_contests_menu_message(message: types.Message, db_user, db: AsyncS
     texts = get_texts(db_user.language)
     if view is None:
         await message.answer(
-            texts.t('CONTEST_NOT_ELIGIBLE', 'Игры доступны только с активной или триальной подпиской.')
+            texts.t('CONTEST_NOT_ELIGIBLE', 'Игры доступны только с активной или пробной подпиской.')
         )
         return
     text, keyboard = view

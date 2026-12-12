@@ -95,6 +95,9 @@ def _gates_on(monkeypatch) -> None:
 
 def _no_price_lookup(service: MonitoringService) -> None:
     service._resolve_renewal_cost_kopeks = AsyncMock(return_value=15000)
+    # Seeded subscriptions default to ``is_trial=True``; keep the retry tests
+    # on the no-network path without a tariff lookup.
+    service._resolve_trial_offer_kopeks = AsyncMock(return_value=None)
 
 
 async def _initial(service: MonitoringService, db, user, subscription):

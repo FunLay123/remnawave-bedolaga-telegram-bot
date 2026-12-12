@@ -55,6 +55,10 @@ _SPOILER_SPAN_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _BLANK_LINE_RE = re.compile(r'\n\s*\n+')
+# Классический HTML рисует разделитель строкой из символов, rich — тегом <hr/>.
+# При переносе такой строки в rich она стала бы лишним абзацем, поэтому её
+# пропускаем, когда разделитель уже поставлен тегом.
+_CLASSIC_DIVIDER_RE = re.compile(r'^[─━—–-]{3,}$')
 # [^<>], а не [^>]: на строке из одних '<' второй вариант перебирает хвост
 # заново с каждой позиции — квадратичное время на тексте, который приходит
 # от пользователя. Заодно честнее: '1 < 2' остаётся текстом, а не съедается
@@ -79,12 +83,22 @@ def _paragraphs_html(lines: list[str]) -> list[str]:
     return [f'<p>{chunk.replace(chr(10), "<br>")}</p>' for chunk in chunks if chunk.strip()]
 
 
-def build_notification_rich_html(text: str, *, logo_url: str = '') -> str | None:
+def build_notification_rich_html(
+    text: str,
+    *,
+    logo_url: str = '',
+    divider_after_line: int = 1,
+) -> str | None:
     """Текст уведомления → rich-разметка в стиле главного меню.
 
     Повторяет визуальный язык ``build_main_menu_rich_html``: шапка с логотипом,
     заголовок в ``<h4>``, ``<hr/>`` под ним и абзацы содержимого. Так уведомление
     выглядит частью того же интерфейса, а не чужеродным текстом.
+
+    ``divider_after_line`` позволяет поставить ``<hr/>`` не сразу после заголовка,
+    а после нескольких первых строк (например, заголовок и благодарность в карточке
+    завершения пробного периода). Значение считается по непустым строкам после
+    заголовка; классическую линию из символов в этом случае заменяет ``<hr/>``.
 
     ``None`` — превратить в rich нельзя, вызывающий шлёт классическое сообщение.
     """
@@ -109,8 +123,34 @@ def build_notification_rich_html(text: str, *, logo_url: str = '') -> str | None
 
     title = lines[first_index].strip()
     rest = lines[first_index + 1 :]
-    if _visible_length(title) <= _TITLE_MAX_LENGTH and any(line.strip() for line in rest):
+
+    # Дополнительные строки шапки (например, благодарность под заголовком).
+    # Пустая строка завершает шапку: дальше уже тело, а не продолжение заголовка.
+    try:
+        header_lines = max(1, int(divider_after_line or 1))
+    except (TypeError, ValueError):
+        header_lines = 1
+    header_extras: list[str] = []
+    if header_lines > 1:
+        cursor = 0
+        while len(header_extras) < header_lines - 1 and cursor < len(rest):
+            candidate = rest[cursor].strip()
+            if not candidate:
+                break
+            header_extras.append(candidate)
+            cursor += 1
+        rest = rest[cursor:]
+
+    if header_extras:
+        # Классическая линия-разделитель уже заменена на <hr/>, не дублируем её абзацем.
+        divider_index = next((i for i, line in enumerate(rest) if line.strip()), None)
+        if divider_index is not None and _CLASSIC_DIVIDER_RE.fullmatch(rest[divider_index].strip()):
+            rest = rest[divider_index + 1 :]
+
+    if _visible_length(title) <= _TITLE_MAX_LENGTH and (header_extras or any(line.strip() for line in rest)):
         blocks.append(f'<h4>{title}</h4>')
+        if header_extras:
+            blocks.append(f'<p>{"<br>".join(header_extras)}</p>')
         blocks.append('<hr/>')
         blocks.extend(_paragraphs_html(rest))
     else:
@@ -130,6 +170,7 @@ async def try_send_rich_notification(
     keyboard: InlineKeyboardMarkup | None = None,
     with_logo: bool = False,
     timeout: float | None = None,
+    divider_after_line: int = 1,
 ) -> bool:
     """Шлёт уведомление rich-сообщением. ``False`` — отправить классическое.
 
@@ -149,7 +190,11 @@ async def try_send_rich_notification(
         return False
 
     logo_url = _resolve_rich_logo_url() if with_logo else ''
-    rich_html = build_notification_rich_html(text, logo_url=logo_url)
+    rich_html = build_notification_rich_html(
+        text,
+        logo_url=logo_url,
+        divider_after_line=divider_after_line,
+    )
     if rich_html is None or len(rich_html) > RICH_TEXT_LIMIT:
         return False
 
@@ -188,7 +233,13 @@ async def try_send_rich_notification(
             # глобально, как в rich-меню, чтобы не долбить недоступную ссылку.
             _mark_logo_unavailable_once(error)
             return await try_send_rich_notification(
-                bot, chat_id, text, keyboard=keyboard, with_logo=False, timeout=timeout
+                bot,
+                chat_id,
+                text,
+                keyboard=keyboard,
+                with_logo=False,
+                timeout=timeout,
+                divider_after_line=divider_after_line,
             )
         if _looks_like_unsupported(error):
             # Сервер не знает про rich — гасим его глобально тем же флагом, что и меню.

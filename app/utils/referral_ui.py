@@ -164,7 +164,7 @@ def build_days_only_referral_screen(
         )
         if trial_available:
             cta = InlineKeyboardButton(
-                text='Начать триал',
+                text='Начать пробный период',
                 callback_data='referral_start_trial',
                 icon_custom_emoji_id=CTA_ICON,
                 style='primary',
@@ -185,7 +185,7 @@ def build_days_only_referral_screen(
 
     terms_lines = []
     if trial_bonus_days > 0:
-        terms_lines.append(f'  +{trial_bonus_days} {_days_word(trial_bonus_days)} к триалу другу')
+        terms_lines.append(f'  +{trial_bonus_days} {_days_word(trial_bonus_days)} к пробному периоду друга')
     if referee_days > 0 or referrer_days > 0:
         if referee_days == referrer_days:
             terms_lines.append(

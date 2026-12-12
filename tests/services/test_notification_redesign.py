@@ -178,6 +178,13 @@ def _buttons(bot) -> dict[str, object]:
     return {button.callback_data: button for row in keyboard.inline_keyboard for button in row}
 
 
+def _single_button(bot):
+    rows = bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard
+    assert len(rows) == 1, f'ожидался один ряд кнопок, а их {len(rows)}'
+    assert len(rows[0]) == 1, f'ожидалась одна кнопка, а их {len(rows[0])}'
+    return rows[0][0]
+
+
 async def test_expiring_autopay_off_uses_off_template_and_renew_primary(monkeypatch):
     texts = _RecordingTexts()
     result, bot = await _send_expiring(
@@ -190,9 +197,9 @@ async def test_expiring_autopay_off_uses_off_template_and_renew_primary(monkeypa
     assert result is True
     assert 'SUBSCRIPTION_EXPIRING_AUTOPAY_OFF' in texts.keys
     buttons = _buttons(bot)
+    assert set(buttons) == {'subscription_extend'}
     assert buttons['subscription_extend'].style == 'primary'
-    assert buttons['balance_topup'].style != 'primary'
-    assert 'menu_subscription' in buttons
+    assert buttons['subscription_extend'].text == 'Продлить подписку'
 
 
 async def test_expiring_autopay_ok_uses_ok_template_and_hides_topup(monkeypatch):
@@ -207,9 +214,9 @@ async def test_expiring_autopay_ok_uses_ok_template_and_hides_topup(monkeypatch)
     assert result is True
     assert 'SUBSCRIPTION_EXPIRING_AUTOPAY_OK' in texts.keys
     buttons = _buttons(bot)
+    assert set(buttons) == {'subscription_extend'}
     assert buttons['subscription_extend'].style == 'primary'
-    assert 'balance_topup' not in buttons
-    assert 'menu_subscription' in buttons
+    assert buttons['subscription_extend'].text == 'Продлить подписку'
 
 
 async def test_expiring_autopay_short_uses_short_template_and_topup_primary(monkeypatch):
@@ -224,9 +231,9 @@ async def test_expiring_autopay_short_uses_short_template_and_topup_primary(monk
     assert result is True
     assert 'SUBSCRIPTION_EXPIRING_AUTOPAY_SHORT' in texts.keys
     buttons = _buttons(bot)
-    assert buttons['balance_topup'].style == 'primary'
-    assert buttons['subscription_extend'].style != 'primary'
-    assert 'menu_subscription' in buttons
+    assert set(buttons) == {'subscription_extend'}
+    assert buttons['subscription_extend'].style == 'primary'
+    assert buttons['subscription_extend'].text == 'Продлить подписку'
 
 
 _EMOJI_IN_BODY_RE = re.compile(r'<tg-emoji|[📅💳💰⚠️⏰✅⛔📊📱]')
@@ -524,7 +531,10 @@ async def test_expired_notification_uses_new_text_and_price(monkeypatch):
     assert 'Подписка закончилась' in text
     assert 'продление' in text
     assert '150 ₽' in text
-    assert _buttons(bot)['subscription_extend'].style == 'primary'
+    button = _single_button(bot)
+    assert button.callback_data == 'subscription_extend'
+    assert button.style == 'primary'
+    assert button.text == 'Продлить подписку'
 
 
 async def test_expired_day1_has_balance_and_button_icons(monkeypatch):
@@ -543,10 +553,10 @@ async def test_expired_day1_has_balance_and_button_icons(monkeypatch):
     text = bot.send_message.await_args.kwargs['text']
     assert 'Отключена' in text
     assert 'Баланс' in text
-    buttons = _buttons(bot)
-    assert buttons['subscription_extend'].icon_custom_emoji_id == '5334552404736104314'
-    assert buttons['balance_topup'].icon_custom_emoji_id == '5258500422393415126'
-    assert buttons['menu_support'].icon_custom_emoji_id == '5988023995125993550'
+    button = _single_button(bot)
+    assert button.callback_data == 'subscription_extend'
+    assert button.icon_custom_emoji_id == '5334552404736104314'
+    assert button.text == 'Продлить подписку'
 
 
 async def test_discount_wave_has_discounted_price_and_two_buttons(monkeypatch):
@@ -620,14 +630,46 @@ async def test_autopay_success_has_main_menu_keyboard(monkeypatch):
     assert button.icon_custom_emoji_id == '5314310000531766389'
 
 
-async def test_trial_ending_uses_new_text_and_button_icons(monkeypatch):
+async def test_trial_ending_has_no_price_and_one_renew_button(monkeypatch):
     _set_sender_settings(monkeypatch)
     monkeypatch.setattr(settings, 'PRICE_30_DAYS', 15000)
     monkeypatch.setattr(settings, 'TIMEZONE', 'UTC')
     from app.services import pricing_engine as pricing_engine_module
 
-    calculate_renewal_price = AsyncMock(return_value=SimpleNamespace(final_total=20000))
+    calculate_renewal_price = AsyncMock()
     monkeypatch.setattr(pricing_engine_module.pricing_engine, 'calculate_renewal_price', calculate_renewal_price)
+    bot = _sender_bot()
+    service = MonitoringService(bot=bot)
+    subscription = _sender_subscription()
+    subscription.end_date = datetime(2026, 7, 2, 16, 30, tzinfo=UTC)
+
+    result = await service._send_trial_ending_notification(
+        SimpleNamespace(),
+        _sender_user(balance=50000),
+        subscription,
+    )
+
+    assert result is True
+    calculate_renewal_price.assert_not_awaited()
+    text = bot.send_message.await_args.kwargs['text']
+    assert '<b>Пробный период закончится 02.07.2026 16:30</b>' in text
+    assert 'за 30 дней' not in text
+    assert 'баланс' not in text.lower()
+    assert '500 ₽' not in text
+    button = _single_button(bot)
+    assert button.callback_data == 'menu_buy'
+    assert button.style == 'primary'
+    assert button.text == 'Продлить подписку'
+    assert button.icon_custom_emoji_id == '5334552404736104314'
+
+
+async def test_trial_ending_tolerates_external_locale_price_placeholders(monkeypatch):
+    """Старые внешние локали могли сохранить {price}/{balance} в шаблоне."""
+    _set_sender_settings(monkeypatch)
+    monkeypatch.setattr(settings, 'TIMEZONE', 'UTC')
+    external = _RecordingTexts()
+    external.templates['TRIAL_ENDING_SOON'] = 'X {end_date} {price} {balance} {tariff_label}'
+    monkeypatch.setattr('app.services.monitoring_service.get_texts', lambda _lang: external)
     bot = _sender_bot()
     service = MonitoringService(bot=bot)
     subscription = _sender_subscription()
@@ -640,39 +682,57 @@ async def test_trial_ending_uses_new_text_and_button_icons(monkeypatch):
     )
 
     assert result is True
-    calculate_renewal_price.assert_awaited_once()
-    assert calculate_renewal_price.await_args.args[2] == 30
-    text = bot.send_message.await_args.kwargs['text']
-    assert '<b>Тестовый период закончится 02.07.2026 16:30</b>' in text
-    assert '200 ₽ за 30 дней' in text, 'цена — из pricing engine, а не константа PRICE_30_DAYS'
-    buttons = _buttons(bot)
-    assert buttons['menu_buy'].style == 'primary'
-    assert buttons['menu_buy'].icon_custom_emoji_id == '5334552404736104314'
-    assert buttons['balance_topup'].icon_custom_emoji_id == '5258500422393415126'
+    assert 'X 02.07.2026 16:30' in bot.send_message.await_args.kwargs['text']
 
 
-async def test_trial_ending_falls_back_to_price_30_days_when_pricing_fails(monkeypatch):
+async def test_trial_expired_card_has_four_emoji_and_single_renew_button(monkeypatch):
     _set_sender_settings(monkeypatch)
-    monkeypatch.setattr(settings, 'PRICE_30_DAYS', 15000)
-    from app.services import pricing_engine as pricing_engine_module
-
-    monkeypatch.setattr(
-        pricing_engine_module.pricing_engine,
-        'calculate_renewal_price',
-        AsyncMock(side_effect=RuntimeError('pricing down')),
-    )
     bot = _sender_bot()
     service = MonitoringService(bot=bot)
+    captured: dict[str, object] = {}
 
-    result = await service._send_trial_ending_notification(
-        SimpleNamespace(),
-        _sender_user(),
-        _sender_subscription(hours=2),
+    async def fake_rich(_bot, _chat_id, text, **kwargs):
+        captured.update(text=text, **kwargs)
+        return False
+
+    monkeypatch.setattr(
+        'app.services.monitoring_service.try_send_rich_notification',
+        fake_rich,
+    )
+    subscription = _sender_subscription(hours=-1)
+    subscription.is_trial = True
+
+    result = await service._send_subscription_expired_notification_result(
+        _sender_user(balance=0),
+        subscription,
+        price_kopeks=15000,
     )
 
-    assert result is True
-    text = bot.send_message.await_args.kwargs['text']
-    assert '150 ₽ за 30 дней' in text
+    assert result.value == 'sent'
+    text = captured['text']
+    assert '5206508932742269444' in text
+    assert '5296372434692234934' in text
+    assert '5307554373457440075' in text
+    assert '5276288708054624909' in text
+    assert '────────────────' in text
+    assert '30 дней — <b>150 ₽</b>' in text
+    assert 'Ваш баланс — <b>0 ₽</b>' in text
+    assert captured['divider_after_line'] == 2
+    button = _single_button(bot)
+    assert button.callback_data == 'menu_buy'
+    assert button.style == 'primary'
+    assert button.text == 'Продлить подписку'
+
+
+def test_trial_expired_card_keeps_a_real_zero_price(monkeypatch):
+    """Скидка 100% — это цена 0 ₽, а не отсутствие предложения."""
+    from app.services.monitoring_service import MonitoringService
+
+    service = MonitoringService.__new__(MonitoringService)
+    message, _keyboard = service._build_trial_expired_card(get_texts('ru'), _sender_user(balance=0), 0)
+
+    assert '30 дней — <b>0 ₽</b>' in message
+    assert 'Ваш баланс — <b>0 ₽</b>' in message
 
 
 @pytest.mark.parametrize(('multi_tariff', 'label'), [(False, 'Моя подписка'), (True, 'Мои подписки')])
