@@ -31,6 +31,27 @@ async def test_global_switch_stops_monitoring_notification_queries(monkeypatch):
     service.bot.send_message.assert_not_awaited()
 
 
+async def test_trial_warning_query_uses_configured_window(monkeypatch):
+    now = datetime(2026, 7, 2, 12, tzinfo=UTC)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(monitoring_service, 'datetime', FixedDatetime)
+    monkeypatch.setattr(monitoring_service.settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(monitoring_service.settings, 'TRIAL_WARNING_HOURS', 4)
+    result = SimpleNamespace(scalars=lambda: SimpleNamespace(all=list))
+    db = SimpleNamespace(execute=AsyncMock(return_value=result))
+
+    await _service()._check_trial_expiring_soon(db)
+
+    query = db.execute.await_args.args[0]
+    date_bounds = {value for value in query.compile().params.values() if isinstance(value, datetime)}
+    assert date_bounds == {now, datetime(2026, 7, 2, 16, tzinfo=UTC)}
+
+
 async def test_expiration_state_updates_even_when_notifications_are_disabled(monkeypatch):
     monkeypatch.setattr(
         NotificationSettingsService,

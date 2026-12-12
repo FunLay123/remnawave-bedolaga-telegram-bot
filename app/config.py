@@ -411,7 +411,7 @@ class Settings(BaseSettings):
     # меньше, чем положено по тарифу. True — прежнее поведение (минимум 1).
     ALLOW_DEVICES_BELOW_TARIFF_LIMIT: bool = False
 
-    TRIAL_WARNING_HOURS: int = 2
+    TRIAL_WARNING_HOURS: int = 4
     ENABLE_NOTIFICATIONS: bool = True
     NOTIFICATION_RETRY_ATTEMPTS: int = 3
     # Уведомления истёкшим и отписавшимся от канала — переключатели меню «Уведомления пользователям»

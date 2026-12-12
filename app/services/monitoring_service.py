@@ -1411,7 +1411,8 @@ class MonitoringService:
             return
 
         try:
-            threshold_time = datetime.now(UTC) + timedelta(hours=2)
+            now = datetime.now(UTC)
+            threshold_time = now + timedelta(hours=settings.get_trial_warning_hours())
 
             result = await db.execute(
                 select(Subscription)
@@ -1428,7 +1429,7 @@ class MonitoringService:
                         Subscription.status == SubscriptionStatus.ACTIVE.value,
                         Subscription.is_trial == True,
                         Subscription.end_date <= threshold_time,
-                        Subscription.end_date > datetime.now(UTC),
+                        Subscription.end_date > now,
                         User.status == UserStatus.ACTIVE.value,
                     )
                 )
@@ -1445,6 +1446,7 @@ class MonitoringService:
                 if not is_subscription_expiry_enabled(user):
                     continue
 
+                # Keep the existing key so earlier reminders still prevent duplicates.
                 if await notification_sent(db, user.id, subscription.id, 'trial_2h'):
                     continue
 
@@ -1453,7 +1455,7 @@ class MonitoringService:
                     if success:
                         await record_notification(db, user.id, subscription.id, 'trial_2h')
                         logger.info(
-                            '🎁 Пользователю отправлено уведомление об окончании тестовой подписки через 2 часа',
+                            '🎁 Пользователю отправлено уведомление о скором окончании тестовой подписки',
                             telegram_id=user.telegram_id,
                         )
 
@@ -2791,10 +2793,11 @@ class MonitoringService:
             tariff_label = _tariff_label_for(subscription)
             message = texts.t(
                 'TRIAL_ENDING_SOON',
-                '\n⏰ <b>Тестовый период{tariff_label} закончится через 2 часа</b>\n\n'
+                '\n⏰ <b>Тестовый период{tariff_label} закончится {end_date}</b>\n\n'
                 'Тариф <b>{price} за 30 дней</b> · баланс <b>{balance}</b>\n\n'
                 'Оформите подписку, чтобы доступ не отключился.\n',
             ).format(
+                end_date=format_local_datetime(subscription.end_date, '%d.%m.%Y %H:%M'),
                 price=settings.format_price(price_kopeks),
                 balance=settings.format_price(int(getattr(user, 'balance_kopeks', 0) or 0)),
                 tariff_label=tariff_label,

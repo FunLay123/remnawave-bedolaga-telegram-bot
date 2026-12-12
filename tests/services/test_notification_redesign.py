@@ -623,24 +623,27 @@ async def test_autopay_success_has_main_menu_keyboard(monkeypatch):
 async def test_trial_ending_uses_new_text_and_button_icons(monkeypatch):
     _set_sender_settings(monkeypatch)
     monkeypatch.setattr(settings, 'PRICE_30_DAYS', 15000)
+    monkeypatch.setattr(settings, 'TIMEZONE', 'UTC')
     from app.services import pricing_engine as pricing_engine_module
 
     calculate_renewal_price = AsyncMock(return_value=SimpleNamespace(final_total=20000))
     monkeypatch.setattr(pricing_engine_module.pricing_engine, 'calculate_renewal_price', calculate_renewal_price)
     bot = _sender_bot()
     service = MonitoringService(bot=bot)
+    subscription = _sender_subscription()
+    subscription.end_date = datetime(2026, 7, 2, 16, 30, tzinfo=UTC)
 
     result = await service._send_trial_ending_notification(
         SimpleNamespace(),
         _sender_user(),
-        _sender_subscription(hours=2),
+        subscription,
     )
 
     assert result is True
     calculate_renewal_price.assert_awaited_once()
     assert calculate_renewal_price.await_args.args[2] == 30
     text = bot.send_message.await_args.kwargs['text']
-    assert 'Тестовый период закончится через 2 часа' in text
+    assert '<b>Тестовый период закончится 02.07.2026 16:30</b>' in text
     assert '200 ₽ за 30 дней' in text, 'цена — из pricing engine, а не константа PRICE_30_DAYS'
     buttons = _buttons(bot)
     assert buttons['menu_buy'].style == 'primary'
