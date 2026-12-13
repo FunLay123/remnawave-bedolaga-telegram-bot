@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,6 +21,7 @@ from app.legal_documents import contacts_text, document_pages
 
 @pytest.fixture(autouse=True)
 def _operator_details(monkeypatch):
+    monkeypatch.setattr(settings, 'LEGAL_HIDE_PERSONAL_DATA', False)
     monkeypatch.setattr(settings, 'LEGAL_OPERATOR_NAME', 'Иван Иванов', raising=False)
     monkeypatch.setattr(settings, 'LEGAL_OPERATOR_INN', '123456789012', raising=False)
     monkeypatch.setattr(settings, 'LEGAL_OPERATOR_ADDRESS', 'г. Москва, ул. Тестовая, 1', raising=False)
@@ -30,6 +32,61 @@ def _operator_details(monkeypatch):
 
 def _all_pages(key: str) -> str:
     return '\n'.join(document_pages(key))
+
+
+@pytest.mark.parametrize('configured', [True, False])
+def test_hidden_documents_keep_terms_without_contact_details(monkeypatch, configured):
+    monkeypatch.setattr(settings, 'LEGAL_HIDE_PERSONAL_DATA', True)
+    fields = (
+        'LEGAL_OPERATOR_NAME',
+        'LEGAL_OPERATOR_INN',
+        'LEGAL_OPERATOR_ADDRESS',
+        'SUPPORT_EMAIL',
+        'SUPPORT_PHONE',
+        'SUPPORT_USERNAME',
+    )
+    details = [getattr(settings, field) for field in fields]
+    if not configured:
+        for field in fields:
+            monkeypatch.setattr(settings, field, '')
+
+    documents = {key: _all_pages(key) for key in ('offer', 'privacy', 'rules', 'refund')}
+    for text in documents.values():
+        assert not any(value in text for value in details)
+        assert '{{' not in text and '[[' not in text
+        assert not re.search(r'\bне указан\b', text)
+        assert 'контакты' not in text.lower() and not re.search(r'^\s*Поддержка:', text, re.MULTILINE)
+        assert 'службу поддержки' in text
+    assert '10 календарных дней' in documents['offer']
+    assert 'до 30 дней' in documents['privacy']
+    assert '11. Изменения' in documents['privacy']
+    assert '8. Изменения' in documents['rules']
+    assert 'дату и сумму платежа' in documents['refund']
+    assert contacts_text() == ''
+
+
+def test_hidden_menus_keep_documents_and_navigation(monkeypatch):
+    monkeypatch.setattr(settings, 'LEGAL_HIDE_PERSONAL_DATA', True)
+    for menu, action in ((get_legal_gate_keyboard(), 'legal_accept'), (get_legal_documents_keyboard(), 'back_to_menu')):
+        callbacks = [button.callback_data for row in menu.inline_keyboard for button in row]
+        assert not any(data.startswith('legal_contacts') for data in callbacks)
+        assert sum(data.startswith('legal_doc:') for data in callbacks) == 4
+        assert action in callbacks
+
+
+@pytest.mark.anyio('asyncio')
+@pytest.mark.parametrize('origin', ['gate', 'hub'])
+async def test_old_contacts_buttons_cannot_open_hidden_screen(monkeypatch, origin):
+    monkeypatch.setattr(settings, 'LEGAL_HIDE_PERSONAL_DATA', True)
+    callback = SimpleNamespace(
+        data=f'legal_contacts:{origin}',
+        message=SimpleNamespace(photo=None, edit_text=AsyncMock(), answer=AsyncMock()),
+        answer=AsyncMock(),
+    )
+    await legal_handlers.show_contacts(callback)
+    callback.answer.assert_awaited_once_with('Раздел недоступен')
+    callback.message.edit_text.assert_not_awaited()
+    callback.message.answer.assert_not_awaited()
 
 
 def test_offer_renders_operator_details_from_settings():

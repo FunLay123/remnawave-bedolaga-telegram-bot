@@ -2593,6 +2593,12 @@ def get_support_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMark
     )
 
 
+def _legal_contacts_rows(origin: str) -> list[list[InlineKeyboardButton]]:
+    if settings.LEGAL_HIDE_PERSONAL_DATA:
+        return []
+    return [[InlineKeyboardButton(text='Контакты', callback_data=f'legal_contacts:{origin}')]]
+
+
 def get_legal_gate_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -2604,7 +2610,7 @@ def get_legal_gate_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text='Политика возвратов', callback_data='legal_doc:refund:1:gate'),
                 InlineKeyboardButton(text='Политика конфиденциальности', callback_data='legal_doc:privacy:1:gate'),
             ],
-            [InlineKeyboardButton(text='Контакты', callback_data='legal_contacts:gate')],
+            *_legal_contacts_rows('gate'),
             [
                 InlineKeyboardButton(
                     text='Принимаю',
@@ -2625,7 +2631,7 @@ def get_legal_documents_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyb
             [InlineKeyboardButton(text='Политика возвратов', callback_data='legal_doc:refund:1:hub')],
             [InlineKeyboardButton(text='Политика конфиденциальности', callback_data='legal_doc:privacy:1:hub')],
             [InlineKeyboardButton(text='Правила сервиса', callback_data='legal_doc:rules:1:hub')],
-            [InlineKeyboardButton(text='Контакты', callback_data='legal_contacts:hub')],
+            *_legal_contacts_rows('hub'),
             [InlineKeyboardButton(text=texts.BACK, callback_data='back_to_menu')],
         ]
     )

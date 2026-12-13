@@ -117,6 +117,7 @@ class Settings(BaseSettings):
     # Реквизиты оператора для оферты и экрана «Контакты». В публичном
     # репозитории остаются пустыми, реальные значения задаются в .env
     # конкретной инсталляции — ФИО, адрес и телефон не должны попадать в git.
+    LEGAL_HIDE_PERSONAL_DATA: bool = False
     LEGAL_OPERATOR_NAME: str = ''
     LEGAL_OPERATOR_INN: str = ''
     LEGAL_OPERATOR_ADDRESS: str = ''

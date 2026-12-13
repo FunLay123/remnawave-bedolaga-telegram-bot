@@ -54,11 +54,15 @@ async def show_legal_gate(callback: types.CallbackQuery, state: FSMContext):
 
 
 async def show_contacts(callback: types.CallbackQuery):
+    caption = contacts_text()
+    if not caption:
+        await callback.answer('Раздел недоступен')
+        return
     parts = (callback.data or '').split(':')
     origin = parts[1] if len(parts) > 1 and parts[1] in {'gate', 'hub'} else 'hub'
     await edit_or_answer_photo(
         callback=callback,
-        caption=contacts_text(),
+        caption=caption,
         keyboard=get_contacts_keyboard(origin),
         parse_mode='HTML',
         force_text=True,

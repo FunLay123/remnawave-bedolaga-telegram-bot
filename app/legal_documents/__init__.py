@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
@@ -16,6 +17,8 @@ from app.utils.telegram_html import stored_html_to_telegram_pages
 
 EDITION = '30.10.2026'
 LEGAL_EMOJI_ID = '5359415772844152891'
+# [[текст с реквизитами|текст без реквизитов]]. Пустая вторая часть скрывает блок.
+_CONTACT_VARIANT = re.compile(r'\[\[(.*?)\|(.*?)\]\]', re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -61,7 +64,10 @@ def load_document_text(key: str) -> str:
 
 def render_document_text(key: str) -> str:
     """Подставляет реквизиты оператора в HTML-шаблон документа."""
-    text = load_document_text(key)
+    hidden = settings.LEGAL_HIDE_PERSONAL_DATA
+    text = _CONTACT_VARIANT.sub(r'\2' if hidden else r'\1', load_document_text(key))
+    if hidden:
+        return text
     for name, value in _contact_values().items():
         text = text.replace(f'{{{{{name}}}}}', value)
     return text
@@ -72,6 +78,8 @@ def document_pages(key: str, max_length: int = 3500) -> list[str]:
 
 
 def contacts_text() -> str:
+    if settings.LEGAL_HIDE_PERSONAL_DATA:
+        return ''
     values = _contact_values()
     lines = [
         '<b>Контакты</b>',
