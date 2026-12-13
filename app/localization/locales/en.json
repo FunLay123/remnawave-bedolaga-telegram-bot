@@ -1693,7 +1693,7 @@
   "TRIAL_ACTIVATION_ERROR": "❌ An error occurred during trial activation. Funds have been returned to your balance.",
   "TRIAL_PAYMENT_CHARGED_NOTE": "💳 {amount} has been deducted from your balance.",
   "TRIAL_CHANNEL_UNSUBSCRIBED": "\n🚫 <b>Access paused</b>\n\nWe couldn't find your subscription to our channel, so the trial plan has been disabled.\n\nJoin the channel and tap “{check_button}” to restore access.",
-  "TRIAL_ENDING_SOON": "\n⏰ <b>The trial period{tariff_label} ends {end_date}</b>\n\nSubscribe to keep access.\n",
+  "TRIAL_ENDING_SOON": "\n⏰ <b>The trial period{tariff_label} ends in {time_left}</b>\n\nSubscribe to keep access.\n",
   "TRIAL_EXPIRED": "\n<tg-emoji emoji-id=\"5206508932742269444\">☔</tg-emoji> <b>The trial period is over</b>\nThanks for trying Asteria <tg-emoji emoji-id=\"5296372434692234934\">❤️</tg-emoji>\n\n────────────────\n\nSubscribe to continue using the service.\n{offer_line}\n<tg-emoji emoji-id=\"5276288708054624909\">💰</tg-emoji> Your balance — <b>{balance}</b>\n",
   "TRIAL_EXPIRED_OFFER_LINE": "{days} days — <b>{price}</b>",
   "TRIAL_INACTIVE_1H": "⏳ <b>An hour has passed and we haven't seen any traffic yet</b>\n\nOpen the connection guide and follow the steps. We're always ready to help!",

@@ -647,7 +647,11 @@ async def test_autopay_success_has_main_menu_keyboard(monkeypatch):
     assert button.icon_custom_emoji_id == '5314310000531766389'
 
 
-async def test_trial_ending_has_no_price_and_one_renew_button(monkeypatch):
+@pytest.mark.parametrize(
+    ('minutes', 'expected'),
+    [(120, '2 часа'), (95, '1 час 35 мин.'), (17, '17 мин.'), (300, '5 часов')],
+)
+async def test_trial_ending_has_no_price_and_one_renew_button(monkeypatch, minutes, expected):
     _set_sender_settings(monkeypatch)
     monkeypatch.setattr(settings, 'PRICE_30_DAYS', 15000)
     monkeypatch.setattr(settings, 'TIMEZONE', 'UTC')
@@ -658,7 +662,7 @@ async def test_trial_ending_has_no_price_and_one_renew_button(monkeypatch):
     bot = _sender_bot()
     service = MonitoringService(bot=bot)
     subscription = _sender_subscription()
-    subscription.end_date = datetime(2026, 7, 2, 16, 30, tzinfo=UTC)
+    subscription.end_date = datetime.now(UTC) + timedelta(minutes=minutes)
 
     result = await service._send_trial_ending_notification(
         SimpleNamespace(),
@@ -669,7 +673,7 @@ async def test_trial_ending_has_no_price_and_one_renew_button(monkeypatch):
     assert result is True
     calculate_renewal_price.assert_not_awaited()
     text = bot.send_message.await_args.kwargs['text']
-    assert '<b>Пробный период закончится 02.07.2026 16:30</b>' in text
+    assert f'<b>Пробный период закончится через {expected}</b>' in text
     assert 'за 30 дней' not in text
     assert 'баланс' not in text.lower()
     assert '500 ₽' not in text
@@ -690,7 +694,7 @@ async def test_trial_ending_tolerates_external_locale_price_placeholders(monkeyp
     bot = _sender_bot()
     service = MonitoringService(bot=bot)
     subscription = _sender_subscription()
-    subscription.end_date = datetime(2026, 7, 2, 16, 30, tzinfo=UTC)
+    subscription.end_date = datetime.now(UTC) + timedelta(hours=2)
 
     result = await service._send_trial_ending_notification(
         SimpleNamespace(),
@@ -699,7 +703,7 @@ async def test_trial_ending_tolerates_external_locale_price_placeholders(monkeyp
     )
 
     assert result is True
-    assert 'X 02.07.2026 16:30' in bot.send_message.await_args.kwargs['text']
+    assert f'X {subscription.end_date:%d.%m.%Y %H:%M}' in bot.send_message.await_args.kwargs['text']
 
 
 async def test_trial_expired_card_has_four_emoji_and_single_renew_button(monkeypatch):

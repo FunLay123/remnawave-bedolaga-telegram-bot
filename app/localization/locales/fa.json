@@ -1820,7 +1820,7 @@
   "TRIAL_ACTIVATION_ERROR": "❌ خطا در فعال‌سازی آزمایشی. وجه به موجودی بازگردانده شد.",
   "TRIAL_PAYMENT_CHARGED_NOTE": "💳 از موجودی شما {amount} کسر شد.",
   "TRIAL_CHANNEL_UNSUBSCRIBED": "\n🚫 <b>دسترسی متوقف شد</b>\n\nعضویت شما در کانال یافت نشد، آزمایشی غیرفعال شد.\n\nعضو شوید و «{check_button}» بزنید.",
-  "TRIAL_ENDING_SOON": "\n⏰ <b>دورهٔ آزمایشی{tariff_label} در {end_date} به پایان می‌رسد</b>\n\nبرای حفظ دسترسی، اشتراک تهیه کنید.\n",
+  "TRIAL_ENDING_SOON": "\n⏰ <b>دورهٔ آزمایشی{tariff_label} تا {time_left} دیگر به پایان می‌رسد</b>\n\nبرای حفظ دسترسی، اشتراک تهیه کنید.\n",
   "TRIAL_EXPIRED": "\n<tg-emoji emoji-id=\"5206508932742269444\">☔</tg-emoji> <b>دورهٔ آزمایشی به پایان رسید</b>\nاز اینکه Asteria را امتحان کردید سپاسگزاریم <tg-emoji emoji-id=\"5296372434692234934\">❤️</tg-emoji>\n\n────────────────\n\nبرای ادامه استفاده، اشتراک تهیه کنید.\n{offer_line}\n<tg-emoji emoji-id=\"5276288708054624909\">💰</tg-emoji> موجودی شما — <b>{balance}</b>\n",
   "TRIAL_EXPIRED_OFFER_LINE": "{days} روز — <b>{price}</b>",
   "TRIAL_INACTIVE_1H": "⏳ <b>یک ساعت گذشت و اتصال برقرار نشده</b>\n\nراهنما را ببینید. آماده کمک هستیم!",

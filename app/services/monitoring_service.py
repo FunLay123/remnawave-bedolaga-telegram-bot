@@ -89,7 +89,7 @@ from app.utils.notification_prefs import get_subscription_expiry_days, is_subscr
 from app.utils.pricing_utils import format_period_description
 from app.utils.promo_offer import get_user_active_promo_discount_percent
 from app.utils.rich_notify import try_send_rich_notification
-from app.utils.subscription_time import ends_within_days
+from app.utils.subscription_time import ends_within_days, time_left
 from app.utils.timezone import format_local_datetime
 
 
@@ -288,6 +288,26 @@ def should_merge_autopay_failure_with_expiring(
     if is_final or not expiry_notifications_enabled or not warning_days:
         return False
     return days_left <= max(warning_days)
+
+
+def _trial_time_left(texts, language: str, minutes: int) -> str:
+    hours, minutes = divmod(minutes, 60)
+    parts = []
+    if hours:
+        if language == 'ru':
+            last = hours % 10
+            unit = 'часов'
+            if not 11 <= hours % 100 <= 14:
+                if last == 1:
+                    unit = 'час'
+                elif 2 <= last <= 4:
+                    unit = 'часа'
+            parts.append(f'{hours} {unit}')
+        else:
+            parts.append(texts.t('SUBSCRIPTION_TIME_LEFT_HOURS', '{hours} ч.').format(hours=hours))
+    if minutes:
+        parts.append(texts.t('SUBSCRIPTION_TIME_LEFT_MINUTES', '{minutes} мин.').format(minutes=minutes))
+    return ' '.join(parts)
 
 
 def _tariff_label_for(subscription) -> str:
@@ -2883,13 +2903,18 @@ class MonitoringService:
                     notification_type=NotificationType.WINBACK_TRIAL_ENDING,
                     context={},
                 )
-            texts = get_texts(getattr(user, 'language', 'ru'))
+            language = getattr(user, 'language', 'ru')
+            texts = get_texts(language)
+            minutes = math.ceil(time_left(subscription.end_date).total_seconds() / 60)
+            if not minutes:
+                return False
             tariff_label = _tariff_label_for(subscription)
             message = texts.t(
                 'TRIAL_ENDING_SOON',
-                '\n⏰ <b>Пробный период{tariff_label} закончится {end_date}</b>\n\n'
+                '\n⏰ <b>Пробный период{tariff_label} закончится через {time_left}</b>\n\n'
                 'Оформите подписку, чтобы доступ не отключился.\n',
             ).format(
+                time_left=_trial_time_left(texts, language, minutes),
                 end_date=format_local_datetime(subscription.end_date, '%d.%m.%Y %H:%M'),
                 tariff_label=tariff_label,
                 # Старые внешние локали могли оставить эти плейсхолдеры.
