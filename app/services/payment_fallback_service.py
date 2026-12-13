@@ -43,6 +43,27 @@ _DEFAULT_TEXT = (
 _DEFAULT_SUPPORT_BUTTON = 'Написать в поддержку'
 
 
+async def checkout_allows_alternative_payment(user_id: Any, checkout_token: str | None) -> bool:
+    """Whether an alternative payment may still be offered for this checkout.
+
+    ``None`` token means an ordinary top-up and is always allowed.  For a bound
+    explicit checkout only a live order qualifies; paid, processing, expired,
+    replaced or unverifiable (Redis error) orders are silently skipped.  This is
+    the shared guard for every provider that uses the fallback service.
+    """
+    if not checkout_token:
+        return True
+    if user_id is None:
+        return False
+    from app.services.subscription_invoice import checkout_is_live
+
+    try:
+        return await checkout_is_live(int(user_id), checkout_token)
+    except Exception:
+        logger.exception('Не удалось проверить заказ перед fallback-оплатой', user_id=user_id)
+        return False
+
+
 def _language_of(user: Any) -> str:
     return getattr(user, 'language', None) or settings.DEFAULT_LANGUAGE
 
@@ -84,8 +105,13 @@ def build_payment_fallback(
     user: Any,
     amount_kopeks: int,
     failed_method: str | None,
+    checkout_token: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Build the Russian fallback text and a keyboard without ``failed_method``."""
+    """Build the Russian fallback text and a keyboard without ``failed_method``.
+
+    ``checkout_token`` keeps an explicit checkout bound when the user switches
+    from the failed provider to an alternative payment method.
+    """
 
     language = _language_of(user)
     texts = get_texts(language)
@@ -97,6 +123,10 @@ def build_payment_fallback(
         exclude_methods={failed_method} if failed_method else None,
         include_support=False,
     )
+    if checkout_token:
+        from app.services.subscription_invoice import bind_buttons
+
+        keyboard = bind_buttons(keyboard, checkout_token)
 
     support_url = settings.get_support_contact_url()
     if support_url:
@@ -124,11 +154,22 @@ async def send_payment_fallback_once(
     amount_kopeks: int,
     failed_method: str,
     payment_id: Any,
+    checkout_token: str | None = None,
 ) -> bool:
     """Send the fallback screen at most once per provider/payment in 24 hours."""
 
     telegram_id = getattr(user, 'telegram_id', None)
     if bot is None or not telegram_id:
+        return False
+
+    if checkout_token and not await checkout_allows_alternative_payment(getattr(user, 'id', None), checkout_token):
+        # The order expired/was paid/replaced while the failed webhook arrived.
+        # No new payment screen and no cooldown entry: this is not a reminder.
+        logger.info(
+            'Fallback-оплата для неактивного заказа пропущена',
+            user_id=getattr(user, 'id', None),
+            payment_id=payment_id,
+        )
         return False
 
     method = (failed_method or '').strip()
@@ -145,7 +186,7 @@ async def send_payment_fallback_once(
         return False
 
     try:
-        text, keyboard = build_payment_fallback(user, amount_kopeks, method)
+        text, keyboard = build_payment_fallback(user, amount_kopeks, method, checkout_token)
         sent = await bot.send_message(
             telegram_id,
             text,

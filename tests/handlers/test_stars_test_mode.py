@@ -118,6 +118,69 @@ async def test_confirm_credits_once_and_shows_standard_success(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_invoice_carries_checkout_token_in_payload(monkeypatch):
+    from app.services.subscription_invoice import invoice_context
+
+    monkeypatch.setattr(settings, 'ADMIN_IDS', '')
+    payment_service = SimpleNamespace(
+        create_stars_invoice=AsyncMock(return_value='https://t.me/invoice'),
+    )
+    monkeypatch.setattr(stars, 'PaymentService', MagicMock(return_value=payment_service))
+
+    state = AsyncMock()
+    state.get_data = AsyncMock(return_value={'stars_prompt_message_id': None})
+    token = 'abcdef1234567890'
+    with invoice_context(token):
+        await stars.process_stars_payment_amount(_message(), _user(), 50_000, state)
+
+    assert payment_service.create_stars_invoice.await_args.kwargs['payload'] == f'balance_7_50000_checkout_{token}'
+
+
+@pytest.mark.asyncio
+async def test_bound_checkout_is_credited_without_a_second_success_screen(monkeypatch):
+    token = 'abcdef1234567890'
+    payload = f'balance_7_50000_checkout_{token}'
+    payment_service = SimpleNamespace(
+        process_stars_payment=AsyncMock(
+            return_value=StarsPaymentResult(
+                success=True,
+                amount_kopeks=50_000,
+                old_balance_kopeks=0,
+                new_balance_kopeks=50_000,
+                checkout_handled=True,
+            )
+        ),
+        build_topup_success_keyboard=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(stars, 'PaymentService', MagicMock(return_value=payment_service))
+
+    state = AsyncMock()
+    state.get_data = AsyncMock(
+        return_value={
+            'stars_test_token': 'token',
+            'stars_test_amount_kopeks': 50_000,
+            'stars_test_stars_amount': 500,
+            'stars_test_payload': payload,
+        }
+    )
+    callback = SimpleNamespace(
+        data='stars_test_pay|50000|token',
+        answer=AsyncMock(),
+        message=SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock()),
+        bot=MagicMock(),
+    )
+    db = AsyncMock()
+    db.refresh = AsyncMock()
+
+    await stars.confirm_stars_test_payment(callback, _user(), db, state)
+
+    assert payment_service.process_stars_payment.await_args.kwargs['payload'] == payload
+    # Итоговый экран привязанного чекаута отправляет finish_checkout, а не хендлер.
+    callback.message.edit_text.assert_not_awaited()
+    callback.message.answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_confirm_is_not_available_to_non_admin(monkeypatch):
     monkeypatch.setattr(settings, 'ADMIN_IDS', '')
     payment_service = MagicMock()

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
 from app.services.payment.errors import PaymentStatusCheckError
+from app.services.subscription_invoice import checkout_owns_result, checkout_token, invoice_metadata
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
 from app.utils.user_utils import format_referrer_info
@@ -151,7 +152,7 @@ class HeleketPaymentMixin:
             discount_percent=discount_percent,
             payment_url=url,
             expires_at=expires_at,
-            metadata={'raw_response': payment_result, **metadata},
+            metadata={'raw_response': payment_result, **invoice_metadata(metadata or {})},
         )
 
         logger.info('Создан Heleket платеж', uuid=uuid, amount_str=amount_str, user_id=user_id)
@@ -308,6 +309,7 @@ class HeleketPaymentMixin:
                     updated_payment.amount_kopeks,
                     'heleket',
                     getattr(updated_payment, 'id', None),
+                    checkout_token(getattr(updated_payment, 'metadata_json', None)),
                 )
             except Exception as fallback_error:  # pragma: no cover - диагностический лог
                 logger.warning(
@@ -445,7 +447,11 @@ class HeleketPaymentMixin:
                 logger.error('Ошибка отправки админ-уведомления Heleket', error=error)
 
             # Отправляем уведомление только Telegram-пользователям
-            if user.telegram_id and settings.is_notifications_enabled():
+            if (
+                user.telegram_id
+                and settings.is_notifications_enabled()
+                and not await checkout_owns_result(user.id, metadata)
+            ):
                 try:
                     keyboard = await self.build_topup_success_keyboard(user)
 
@@ -466,10 +472,10 @@ class HeleketPaymentMixin:
 
         # Автопокупка из сохранённой корзины и уведомление о корзине
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
 
-            await send_cart_notification_after_topup(
-                user, updated_payment.amount_kopeks, db, getattr(self, 'bot', None)
+            await complete_topup_after_credit(
+                db, user, updated_payment.amount_kopeks, getattr(self, 'bot', None), metadata
             )
         except Exception as error:
             logger.error(

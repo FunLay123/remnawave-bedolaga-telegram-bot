@@ -838,6 +838,10 @@ class Settings(BaseSettings):
     EMAIL_DISABLED_TYPES: str = ''
 
     AUTO_PURCHASE_AFTER_TOPUP_ENABLED: bool = False
+    # Explicit subscription checkout: an insufficient-balance order is bound to
+    # the exact top-up invoice and is fulfilled automatically once that invoice
+    # is paid.  Legacy AUTO_PURCHASE_AFTER_TOPUP_ENABLED stays independent.
+    SUBSCRIPTION_AUTO_CHECKOUT_ENABLED: bool = True
 
     # Отключение превью ссылок в сообщениях бота
     DISABLE_WEB_PAGE_PREVIEW: bool = False
@@ -2465,6 +2469,21 @@ class Settings(BaseSettings):
 
     def is_auto_purchase_after_topup_enabled(self) -> bool:
         value = getattr(self, 'AUTO_PURCHASE_AFTER_TOPUP_ENABLED', False)
+
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            return normalized in {'1', 'true', 'yes', 'on'}
+
+        return bool(value)
+
+    def is_subscription_auto_checkout_enabled(self) -> bool:
+        """Whether a *new* explicit subscription checkout may be created.
+
+        Already-issued bound invoices are always settled independently of this
+        switch; it only gates binding a fresh insufficient-balance order to a
+        top-up invoice.
+        """
+        value = getattr(self, 'SUBSCRIPTION_AUTO_CHECKOUT_ENABLED', True)
 
         if isinstance(value, str):
             normalized = value.strip().lower()

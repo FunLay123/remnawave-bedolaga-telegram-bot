@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
 from app.services.pal24_service import Pal24APIError
+from app.services.subscription_invoice import checkout_owns_result, invoice_metadata
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
 from app.utils.user_utils import format_referrer_info
@@ -149,6 +150,7 @@ class Pal24PaymentMixin:
             'raw_response': response,
             'selected_method': normalized_payment_method,
         }
+        metadata_payload = invoice_metadata(metadata_payload)
 
         payment = await payment_module.create_pal24_payment(
             db,
@@ -485,7 +487,12 @@ class Pal24PaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки админ уведомления Pal24', error=error)
 
-        if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
+        if (
+            getattr(self, 'bot', None)
+            and user.telegram_id
+            and settings.is_notifications_enabled()
+            and not await checkout_owns_result(user.id, metadata)
+        ):
             try:
                 keyboard = await self.build_topup_success_keyboard(user)
                 await self.bot.send_message(
@@ -502,9 +509,9 @@ class Pal24PaymentMixin:
                 logger.error('Ошибка отправки уведомления пользователю Pal24', error=error)
 
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
 
-            await send_cart_notification_after_topup(user, payment.amount_kopeks, db, getattr(self, 'bot', None))
+            await complete_topup_after_credit(db, user, payment.amount_kopeks, getattr(self, 'bot', None), metadata)
         except Exception as error:
             logger.error(
                 'Ошибка при работе с сохраненной корзиной для пользователя', user_id=user.id, error=error, exc_info=True

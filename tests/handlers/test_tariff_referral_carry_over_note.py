@@ -178,6 +178,11 @@ def _patch_tariff_pricing(monkeypatch, subscription: SimpleNamespace) -> None:
         'get_tariff_confirm_keyboard',
         MagicMock(return_value='KB'),
     )
+    monkeypatch.setattr(
+        purchase_module,
+        'save_manual_quote',
+        AsyncMock(return_value='abcdef1234567890'),
+    )
 
 
 def _assert_preview_date(rendered: str, prefix: str, before: datetime, after: datetime, days: int) -> None:

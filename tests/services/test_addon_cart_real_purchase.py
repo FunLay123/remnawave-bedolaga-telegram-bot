@@ -328,7 +328,8 @@ def test_every_payment_provider_calls_the_shared_topup_hook():
     missing = [
         str(path.relative_to(payment_dir.parent.parent))
         for path in providers + extra
-        if 'send_cart_notification_after_topup(' not in path.read_text(encoding='utf-8')
+        if 'complete_topup_after_credit(' not in path.read_text(encoding='utf-8')
+        and 'send_cart_notification_after_topup(' not in path.read_text(encoding='utf-8')
     ]
 
     assert len(providers) >= 25, providers

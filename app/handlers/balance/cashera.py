@@ -13,6 +13,7 @@ from app.keyboards.inline import get_back_keyboard
 from app.keyboards.topup_amounts import get_topup_amount_keyboard
 from app.localization.texts import get_texts
 from app.services.payment_service import PaymentService
+from app.services.subscription_invoice import bind_buttons, current_checkout_token, invoice_context, split_checkout
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
 from app.utils.notification_emoji import style_notification_text
@@ -74,6 +75,7 @@ async def _prompt_amount(message: types.Message, db_user: User, state: FSMContex
         settings.CASHERA_MAX_AMOUNT_KOPEKS,
     )
     keyboard = await get_topup_amount_keyboard('cashera', db_user.language, back_callback='balance_topup')
+    keyboard = bind_buttons(keyboard, current_checkout_token())
 
     await message.edit_text(message_text, reply_markup=keyboard, parse_mode='HTML')
 
@@ -107,10 +109,14 @@ async def start_cashera_payment(callback: types.CallbackQuery, db_user: User, st
 
     await state.update_data(payment_method='cashera')
     data = await state.get_data()
+    _, checkout_token = split_checkout(callback.data)
+    if checkout_token:
+        await state.update_data(checkout_token=checkout_token)
     has_pending_amount = bool(int(data.get('cashera_pending_amount') or 0))
 
     if len(active_methods) == 1:
-        await _prompt_amount(callback.message, db_user, state, active_methods[0])
+        with invoice_context(checkout_token):
+            await _prompt_amount(callback.message, db_user, state, active_methods[0])
         await callback.answer()
         return
 
@@ -129,7 +135,7 @@ async def start_cashera_payment(callback: types.CallbackQuery, db_user: User, st
 
     await callback.message.edit_text(
         payment_submethod_text(settings.get_cashera_display_name()),
-        reply_markup=types.InlineKeyboardMarkup(inline_keyboard=buttons),
+        reply_markup=bind_buttons(types.InlineKeyboardMarkup(inline_keyboard=buttons), checkout_token),
         parse_mode='HTML',
     )
     if not has_pending_amount:
@@ -139,24 +145,32 @@ async def start_cashera_payment(callback: types.CallbackQuery, db_user: User, st
 
 @error_handler
 async def handle_cashera_method_selection(callback: types.CallbackQuery, db_user: User, state: FSMContext):
-    method_code = callback.data.removeprefix(METHOD_CALLBACK_PREFIX)
+    base_data, checkout_token = split_checkout(callback.data)
+    method_code = (base_data or '').removeprefix(METHOD_CALLBACK_PREFIX)
     if method_code not in _get_active_methods():
         await callback.answer('⚠️ Этот способ сейчас недоступен', show_alert=True)
         return
-    await _prompt_amount(callback.message, db_user, state, method_code)
+    if checkout_token:
+        await state.update_data(checkout_token=checkout_token)
+    with invoice_context(checkout_token):
+        await _prompt_amount(callback.message, db_user, state, method_code)
     await callback.answer()
 
 
 @error_handler
 async def start_cashera_direct_method(callback: types.CallbackQuery, db_user: User, state: FSMContext):
     """Метод выбран прямо на экране способов пополнения (CASHERA_INLINE_METHODS)."""
-    method_code = callback.data.removeprefix(DIRECT_CALLBACK_PREFIX)
+    base_data, direct_token = split_checkout(callback.data)
+    method_code = (base_data or '').removeprefix(DIRECT_CALLBACK_PREFIX)
     if not await _guard(callback, db_user):
         return
     if method_code not in _get_active_methods():
         await callback.answer('⚠️ Этот способ сейчас недоступен', show_alert=True)
         return
-    await _prompt_amount(callback.message, db_user, state, method_code)
+    if direct_token:
+        await state.update_data(checkout_token=direct_token)
+    with invoice_context(direct_token):
+        await _prompt_amount(callback.message, db_user, state, method_code)
     await callback.answer()
 
 

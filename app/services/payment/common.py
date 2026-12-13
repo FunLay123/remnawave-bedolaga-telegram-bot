@@ -346,6 +346,19 @@ async def send_cart_notification_after_topup(
         try_resume_disabled_daily_after_topup,
     )
 
+    # An explicit-checkout cart belongs to one token-bound invoice. Any other
+    # deposit must stay a plain top-up — no cart purchase, no legacy extension.
+    try:
+        bound_cart = await user_cart_service.get_user_cart(user.id)
+    except Exception:
+        bound_cart = None
+    if bound_cart and bound_cart.get('checkout_id'):
+        logger.info(
+            'Корзина привязана к конкретному счёту — побочные автопокупки пропущены',
+            user_id=getattr(user, 'id', None),
+        )
+        return False
+
     # Try to resume DISABLED daily subscription immediately (highest priority)
     try:
         daily_resumed = await try_resume_disabled_daily_after_topup(db, user, bot=bot)
@@ -404,6 +417,54 @@ async def send_cart_notification_after_topup(
             exc_info=True,
         )
 
+    return False
+
+
+async def complete_topup_after_credit(
+    db: AsyncSession,
+    user: Any,
+    amount_kopeks: int,
+    bot: Any | None,
+    metadata: dict | None = None,
+) -> bool:
+    """Finish an explicit checkout bound to this payment, else run legacy effects.
+
+    Providers call this *instead of* ``send_cart_notification_after_topup`` so a
+    paid invoice can carry the checkout token in its local metadata. Returns
+    True when the payment belonged to a bound checkout (the result notification
+    is already sent by ``finish_checkout``).
+    """
+    from app.services.subscription_invoice import finish_checkout
+
+    try:
+        if await finish_checkout(db, user, bot, amount_kopeks, metadata):
+            return True
+    except Exception:
+        logger.exception(
+            'Ошибка завершения оплаченной подписки',
+            user_id=getattr(user, 'id', None),
+        )
+        # The provider skipped its generic screen for this token, so never end
+        # with silence: send a conservative "check subscription" result.
+        from app.services.subscription_invoice import _notify
+
+        try:
+            await _notify(
+                bot,
+                getattr(user, 'telegram_id', None),
+                amount_kopeks,
+                getattr(user, 'balance_kopeks', 0) or 0,
+                None,
+                status='uncertain',
+            )
+        except Exception:
+            logger.exception(
+                'Не удалось отправить резервное уведомление об оплате подписки',
+                user_id=getattr(user, 'id', None),
+            )
+        return True
+
+    await send_cart_notification_after_topup(user, amount_kopeks, db, bot)
     return False
 
 

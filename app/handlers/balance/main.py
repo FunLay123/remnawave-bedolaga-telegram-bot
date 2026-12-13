@@ -22,6 +22,14 @@ from app.keyboards.inline import (
 from app.keyboards.topup_amounts import get_topup_sum_keyboard, resolve_config_method_id
 from app.localization.texts import get_texts
 from app.services.payment_method_config_service import DEFAULT_QUICK_AMOUNTS, get_methods_amount_limits
+from app.services.subscription_invoice import (
+    CHECKOUT_LIVE,
+    bind_buttons,
+    clear_checkout_state,
+    inspect_checkout,
+    invoice_context,
+    split_checkout,
+)
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
 from app.utils.payment_button_styles import styled_button
@@ -420,6 +428,7 @@ async def _render_payment_methods(
     amount_kopeks: int,
     *,
     edit: bool,
+    checkout_token: str | None = None,
 ) -> bool:
     """Список способов, доступных для суммы. False — автоматических способов нет."""
     keyboard = get_payment_methods_keyboard(amount_kopeks, db_user.language, back_callback='balance_topup')
@@ -457,7 +466,7 @@ async def _render_payment_methods(
         has_direct_methods=True,
         amount_kopeks=amount_kopeks,
     )
-    markup = types.InlineKeyboardMarkup(inline_keyboard=rows)
+    markup = bind_buttons(types.InlineKeyboardMarkup(inline_keyboard=rows), checkout_token)
 
     if edit:
         await _edit_payment_screen(target, full_text, markup)
@@ -466,7 +475,12 @@ async def _render_payment_methods(
     return True
 
 
-async def _show_amount_select_screen(target: types.Message, db_user: User, db: AsyncSession) -> bool:
+async def _show_amount_select_screen(
+    target: types.Message,
+    db_user: User,
+    db: AsyncSession,
+    checkout_token: str | None = None,
+) -> bool:
     """Экран выбора суммы пополнения.
 
     ``False`` — автоматических способов нет, показан экран поддержки/недоступности
@@ -505,7 +519,10 @@ async def _show_amount_select_screen(target: types.Message, db_user: User, db: A
 
     amounts = [amount for amount in DEFAULT_QUICK_AMOUNTS if min_bound <= amount <= max_bound]
     text = topup_amount_select_text(db_user.balance_kopeks, min_bound, max_bound)
-    keyboard = get_topup_sum_keyboard(db_user.language, amounts, back_callback='back_to_menu')
+    keyboard = bind_buttons(
+        get_topup_sum_keyboard(db_user.language, amounts, back_callback='back_to_menu'),
+        checkout_token,
+    )
 
     await _edit_payment_screen(target, text, keyboard)
     return True
@@ -519,6 +536,7 @@ async def show_topup_amount_select(
     state: FSMContext,
 ):
     texts = get_texts(db_user.language)
+    _, checkout_token = split_checkout(callback.data)
 
     # Проверка ограничения на пополнение
     if getattr(db_user, 'restriction_topup', False):
@@ -537,9 +555,12 @@ async def show_topup_amount_select(
         await callback.answer()
         return
 
-    if await _show_amount_select_screen(callback.message, db_user, db):
+    if await _show_amount_select_screen(callback.message, db_user, db, checkout_token):
         await state.set_state(BalanceStates.waiting_for_amount)
-        await state.update_data(awaiting_topup_amount=True, payment_method=None)
+        data_update = {'awaiting_topup_amount': True, 'payment_method': None}
+        if checkout_token:
+            data_update['checkout_token'] = checkout_token
+        await state.update_data(**data_update)
     else:
         await state.clear()
     await callback.answer()
@@ -553,7 +574,8 @@ async def handle_topup_sum_choice(
     state: FSMContext,
 ):
     try:
-        _, amount_str = callback.data.split('|', 1)
+        base, checkout_token = split_checkout(callback.data)
+        _, amount_str = base.split('|', 1)
         amount_kopeks = int(amount_str)
     except (AttributeError, TypeError, ValueError):
         await callback.answer('❌ Некорректный запрос', show_alert=True)
@@ -566,14 +588,24 @@ async def handle_topup_sum_choice(
     if (
         amount_kopeks < DEFAULT_TOPUP_MIN_KOPEKS
         or amount_kopeks > DEFAULT_TOPUP_MAX_KOPEKS
-        or not await _render_payment_methods(callback.message, db_user, db, amount_kopeks, edit=True)
+        or not await _render_payment_methods(
+            callback.message,
+            db_user,
+            db,
+            amount_kopeks,
+            edit=True,
+            checkout_token=checkout_token,
+        )
     ):
         # Сумма вне допустимого диапазона или для неё нет способов оплаты:
         # прямой topup_sum| не должен упираться в алерт без выхода — возвращаем
         # пользователя на экран выбора суммы.
-        if await _show_amount_select_screen(callback.message, db_user, db):
+        if await _show_amount_select_screen(callback.message, db_user, db, checkout_token):
             await state.set_state(BalanceStates.waiting_for_amount)
-            await state.update_data(awaiting_topup_amount=True, payment_method=None)
+            data_update = {'awaiting_topup_amount': True, 'payment_method': None}
+            if checkout_token:
+                data_update['checkout_token'] = checkout_token
+            await state.update_data(**data_update)
         else:
             await state.clear()
         await callback.answer('Выберите сумму пополнения')
@@ -746,13 +778,38 @@ async def process_topup_amount(message: types.Message, db_user: User, state: FSM
 
         amount_kopeks = int(amount_rubles * 100)
         data = await state.get_data()
+        checkout_token = data.get('checkout_token')
+        if checkout_token:
+            # The prompt may outlive its checkout.  A typed amount must never
+            # turn a stale token into another invoice.
+            status = await inspect_checkout(db_user.id, checkout_token)
+            if status.state != CHECKOUT_LIVE:
+                from app.handlers.subscription.stale_checkout import typed_amount_stale_text
+
+                # End this order's amount prompt completely: clearing only the
+                # token would leave payment_method and the waiting state, and
+                # the next typed number would become an ordinary invoice.
+                await clear_checkout_state(state, checkout_token, finish_input=True)
+                await message.answer(
+                    typed_amount_stale_text(status),
+                    reply_markup=get_back_keyboard(db_user.language, callback_data='menu_subscription'),
+                    parse_mode='HTML',
+                )
+                return
 
         # Пользователь ещё не выбрал способ: показать список для введённой суммы.
         if data.get('awaiting_topup_amount') and not data.get('payment_method'):
             from app.database.database import AsyncSessionLocal
 
             async with AsyncSessionLocal() as db:
-                rendered = await _render_payment_methods(message, db_user, db, amount_kopeks, edit=False)
+                rendered = await _render_payment_methods(
+                    message,
+                    db_user,
+                    db,
+                    amount_kopeks,
+                    edit=False,
+                    checkout_token=checkout_token,
+                )
             if rendered:
                 await state.clear()
             else:
@@ -775,8 +832,9 @@ async def process_topup_amount(message: types.Message, db_user: User, state: FSM
             )
             return
 
-        if not await route_payment_by_method(message, db_user, amount_kopeks, state, payment_method):
-            await message.answer('Неизвестный способ оплаты')
+        with invoice_context(checkout_token):
+            if not await route_payment_by_method(message, db_user, amount_kopeks, state, payment_method):
+                await message.answer('Неизвестный способ оплаты')
 
     except (ValueError, OverflowError, InvalidOperation):
         # Страховка на случай других путей разбора суммы: пользователь должен
@@ -840,7 +898,8 @@ async def handle_topup_amount_callback(
     state: FSMContext,
 ):
     try:
-        _, method, amount_str = callback.data.split('|', 2)
+        base, checkout_token = split_checkout(callback.data)
+        _, method, amount_str = base.split('|', 2)
         amount_kopeks = int(amount_str)
     except ValueError:
         await callback.answer('❌ Некорректный запрос', show_alert=True)
@@ -849,6 +908,13 @@ async def handle_topup_amount_callback(
     if amount_kopeks <= 0:
         await callback.answer('❌ Некорректная сумма', show_alert=True)
         return
+
+    # Запоминаем привязку: второй уровень выбора (Platega/Cashera) и ручной ввод
+    # суммы живут в отдельных колбэках/сообщениях и достают токен из состояния.
+    if checkout_token:
+        await state.update_data(checkout_token=checkout_token)
+    elif (await state.get_data()).get('checkout_token'):
+        await state.update_data(checkout_token=None)
 
     # Сценарии, которым передаётся сам callback, отвечают на нажатие сами (у них свои алерты).
     if method == 'tribute':
@@ -863,7 +929,8 @@ async def handle_topup_amount_callback(
             from .platega import start_platega_payment
 
             await state.update_data(platega_pending_amount=amount_kopeks)
-            await start_platega_payment(callback, db_user, state)
+            with invoice_context(checkout_token):
+                await start_platega_payment(callback, db_user, state)
             return
 
     if method == 'cashera':
@@ -872,7 +939,8 @@ async def handle_topup_amount_callback(
             from .cashera import start_cashera_payment
 
             await state.update_data(cashera_pending_amount=amount_kopeks)
-            await start_cashera_payment(callback, db_user, state)
+            with invoice_context(checkout_token):
+                await start_cashera_payment(callback, db_user, state)
             return
 
     # Снимаем «часики» до похода к провайдеру: создание платежа может идти секунды, а Telegram
@@ -889,7 +957,8 @@ async def handle_topup_amount_callback(
             await state.update_data(payment_method='platega', platega_method=platega_method_code)
             await state.set_state(BalanceStates.waiting_for_amount)
             async with AsyncSessionLocal() as db:
-                await process_platega_payment_amount(callback.message, db_user, db, amount_kopeks, state)
+                with invoice_context(checkout_token):
+                    await process_platega_payment_amount(callback.message, db_user, db, amount_kopeks, state)
         elif method.startswith('cashera_m_'):
             from app.database.database import AsyncSessionLocal
 
@@ -898,7 +967,8 @@ async def handle_topup_amount_callback(
             await state.update_data(payment_method='cashera', cashera_method=method.removeprefix('cashera_m_'))
             await state.set_state(BalanceStates.waiting_for_amount)
             async with AsyncSessionLocal() as db:
-                await process_cashera_payment_amount(callback.message, db_user, db, amount_kopeks, state)
+                with invoice_context(checkout_token):
+                    await process_cashera_payment_amount(callback.message, db_user, db, amount_kopeks, state)
         elif method == 'platega':
             # Код способа уже лежит в состоянии — проверено выше.
             from app.database.database import AsyncSessionLocal
@@ -907,13 +977,15 @@ async def handle_topup_amount_callback(
 
             await state.set_state(BalanceStates.waiting_for_amount)
             async with AsyncSessionLocal() as db:
-                await process_platega_payment_amount(callback.message, db_user, db, amount_kopeks, state)
+                with invoice_context(checkout_token):
+                    await process_platega_payment_amount(callback.message, db_user, db, amount_kopeks, state)
         # Стандартные методы через роутер
         else:
             await state.update_data(payment_method=method)
             await state.set_state(BalanceStates.waiting_for_amount)
-            if not await route_payment_by_method(callback.message, db_user, amount_kopeks, state, method):
-                await _reply_after_answer(callback, '❌ Неизвестный способ оплаты')
+            with invoice_context(checkout_token):
+                if not await route_payment_by_method(callback.message, db_user, amount_kopeks, state, method):
+                    await _reply_after_answer(callback, '❌ Неизвестный способ оплаты')
 
     except TelegramBadRequest:
         raise  # устаревший запрос и прочие ответы Telegram классифицирует @error_handler
@@ -923,39 +995,49 @@ async def handle_topup_amount_callback(
 
 
 def register_balance_handlers(dp: Dispatcher):
+    from app.middlewares.checkout_screen import CheckoutScreenMiddleware
+
+    dp.callback_query.middleware(CheckoutScreenMiddleware())
+
     dp.callback_query.register(show_balance_menu, F.data == 'menu_balance')
 
     dp.callback_query.register(show_balance_history, F.data == 'balance_history')
 
     dp.callback_query.register(handle_balance_history_pagination, F.data.startswith('balance_history_page_'))
 
-    dp.callback_query.register(show_topup_amount_select, F.data == 'balance_topup')
-    dp.callback_query.register(handle_topup_sum_choice, F.data.startswith('topup_sum|'))
+    dp.callback_query.register(
+        show_topup_amount_select,
+        F.data.regexp(r'^balance_topup(\|[0-9a-f]{16})?$'),
+    )
+    dp.callback_query.register(
+        handle_topup_sum_choice,
+        F.data.regexp(r'^topup_sum\|[0-9]+(\|[0-9a-f]{16})?$'),
+    )
 
     from .stars import confirm_stars_test_payment, start_stars_payment
 
-    dp.callback_query.register(start_stars_payment, F.data == 'topup_stars')
+    dp.callback_query.register(start_stars_payment, F.data.regexp(r'^topup_stars(\|[0-9a-f]{16})?$'))
     dp.callback_query.register(confirm_stars_test_payment, F.data.startswith('stars_test_pay|'))
 
     from .yookassa import start_yookassa_payment
 
-    dp.callback_query.register(start_yookassa_payment, F.data == 'topup_yookassa')
+    dp.callback_query.register(start_yookassa_payment, F.data.regexp(r'^topup_yookassa(\|[0-9a-f]{16})?$'))
 
     from .yookassa import start_yookassa_sbp_payment
 
-    dp.callback_query.register(start_yookassa_sbp_payment, F.data == 'topup_yookassa_sbp')
+    dp.callback_query.register(start_yookassa_sbp_payment, F.data.regexp(r'^topup_yookassa_sbp(\|[0-9a-f]{16})?$'))
 
     from .mulenpay import start_mulenpay_payment
 
-    dp.callback_query.register(start_mulenpay_payment, F.data == 'topup_mulenpay')
+    dp.callback_query.register(start_mulenpay_payment, F.data.regexp(r'^topup_mulenpay(\|[0-9a-f]{16})?$'))
 
     from .wata import start_wata_payment
 
-    dp.callback_query.register(start_wata_payment, F.data == 'topup_wata')
+    dp.callback_query.register(start_wata_payment, F.data.regexp(r'^topup_wata(\|[0-9a-f]{16})?$'))
 
     from .pal24 import start_pal24_payment
 
-    dp.callback_query.register(start_pal24_payment, F.data == 'topup_pal24')
+    dp.callback_query.register(start_pal24_payment, F.data.regexp(r'^topup_pal24(\|[0-9a-f]{16})?$'))
     from .pal24 import handle_pal24_method_selection
 
     dp.callback_query.register(
@@ -965,14 +1047,14 @@ def register_balance_handlers(dp: Dispatcher):
 
     from .platega import handle_platega_method_selection, start_platega_direct_method, start_platega_payment
 
-    dp.callback_query.register(start_platega_payment, F.data == 'topup_platega')
+    dp.callback_query.register(start_platega_payment, F.data.regexp(r'^topup_platega(\|[0-9a-f]{16})?$'))
     dp.callback_query.register(
         handle_platega_method_selection,
         F.data.startswith('platega_method_'),
     )
     dp.callback_query.register(
         start_platega_direct_method,
-        F.data.regexp(r'^topup_platega_m\d+$'),
+        F.data.regexp(r'^topup_platega_m\d+(\|[0-9a-f]{16})?$'),
     )
 
     from .yookassa import check_yookassa_payment_status
@@ -981,7 +1063,7 @@ def register_balance_handlers(dp: Dispatcher):
 
     from .tribute import start_tribute_payment
 
-    dp.callback_query.register(start_tribute_payment, F.data == 'topup_tribute')
+    dp.callback_query.register(start_tribute_payment, F.data.regexp(r'^topup_tribute(\|[0-9a-f]{16})?$'))
 
     dp.callback_query.register(request_support_topup, F.data == 'topup_support')
 
@@ -993,7 +1075,7 @@ def register_balance_handlers(dp: Dispatcher):
 
     from .cryptobot import start_cryptobot_payment
 
-    dp.callback_query.register(start_cryptobot_payment, F.data == 'topup_cryptobot')
+    dp.callback_query.register(start_cryptobot_payment, F.data.regexp(r'^topup_cryptobot(\|[0-9a-f]{16})?$'))
 
     from .cryptobot import check_cryptobot_payment_status
 
@@ -1001,12 +1083,12 @@ def register_balance_handlers(dp: Dispatcher):
 
     from .heleket import check_heleket_payment_status, start_heleket_payment
 
-    dp.callback_query.register(start_heleket_payment, F.data == 'topup_heleket')
+    dp.callback_query.register(start_heleket_payment, F.data.regexp(r'^topup_heleket(\|[0-9a-f]{16})?$'))
     dp.callback_query.register(check_heleket_payment_status, F.data.startswith('check_heleket_'))
 
     from .cloudpayments import start_cloudpayments_payment
 
-    dp.callback_query.register(start_cloudpayments_payment, F.data == 'topup_cloudpayments')
+    dp.callback_query.register(start_cloudpayments_payment, F.data.regexp(r'^topup_cloudpayments(\|[0-9a-f]{16})?$'))
 
     from .freekassa import (
         start_freekassa_card_topup,
@@ -1014,9 +1096,9 @@ def register_balance_handlers(dp: Dispatcher):
         start_freekassa_topup,
     )
 
-    dp.callback_query.register(start_freekassa_topup, F.data == 'topup_freekassa')
-    dp.callback_query.register(start_freekassa_sbp_topup, F.data == 'topup_freekassa_sbp')
-    dp.callback_query.register(start_freekassa_card_topup, F.data == 'topup_freekassa_card')
+    dp.callback_query.register(start_freekassa_topup, F.data.regexp(r'^topup_freekassa(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_freekassa_sbp_topup, F.data.regexp(r'^topup_freekassa_sbp(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_freekassa_card_topup, F.data.regexp(r'^topup_freekassa_card(\|[0-9a-f]{16})?$'))
 
     from .kassa_ai import (
         start_kassa_ai_card_topup,
@@ -1025,26 +1107,28 @@ def register_balance_handlers(dp: Dispatcher):
         start_kassa_ai_topup,
     )
 
-    dp.callback_query.register(start_kassa_ai_topup, F.data == 'topup_kassa_ai')
-    dp.callback_query.register(start_kassa_ai_sbp_topup, F.data == 'topup_kassa_ai_sbp')
-    dp.callback_query.register(start_kassa_ai_card_topup, F.data == 'topup_kassa_ai_card')
-    dp.callback_query.register(start_kassa_ai_sberpay_topup, F.data == 'topup_kassa_ai_sberpay')
+    dp.callback_query.register(start_kassa_ai_topup, F.data.regexp(r'^topup_kassa_ai(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_kassa_ai_sbp_topup, F.data.regexp(r'^topup_kassa_ai_sbp(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_kassa_ai_card_topup, F.data.regexp(r'^topup_kassa_ai_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(
+        start_kassa_ai_sberpay_topup, F.data.regexp(r'^topup_kassa_ai_sberpay(\|[0-9a-f]{16})?$')
+    )
 
     from .riopay import start_riopay_topup
 
-    dp.callback_query.register(start_riopay_topup, F.data == 'topup_riopay')
+    dp.callback_query.register(start_riopay_topup, F.data.regexp(r'^topup_riopay(\|[0-9a-f]{16})?$'))
 
     from .severpay import start_severpay_topup
 
-    dp.callback_query.register(start_severpay_topup, F.data == 'topup_severpay')
+    dp.callback_query.register(start_severpay_topup, F.data.regexp(r'^topup_severpay(\|[0-9a-f]{16})?$'))
 
     from .paypear import start_paypear_topup
 
-    dp.callback_query.register(start_paypear_topup, F.data == 'topup_paypear')
+    dp.callback_query.register(start_paypear_topup, F.data.regexp(r'^topup_paypear(\|[0-9a-f]{16})?$'))
 
     from .rollypay import start_rollypay_topup
 
-    dp.callback_query.register(start_rollypay_topup, F.data == 'topup_rollypay')
+    dp.callback_query.register(start_rollypay_topup, F.data.regexp(r'^topup_rollypay(\|[0-9a-f]{16})?$'))
 
     from .overpay import (
         start_overpay_card_topup,
@@ -1053,22 +1137,24 @@ def register_balance_handlers(dp: Dispatcher):
         start_overpay_topup,
     )
 
-    dp.callback_query.register(start_overpay_topup, F.data == 'topup_overpay')
-    dp.callback_query.register(start_overpay_fps_topup, F.data == 'topup_overpay_fps')
-    dp.callback_query.register(start_overpay_card_topup, F.data == 'topup_overpay_card')
-    dp.callback_query.register(start_overpay_int_topup, F.data == 'topup_overpay_int')
+    dp.callback_query.register(start_overpay_topup, F.data.regexp(r'^topup_overpay(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_overpay_fps_topup, F.data.regexp(r'^topup_overpay_fps(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_overpay_card_topup, F.data.regexp(r'^topup_overpay_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_overpay_int_topup, F.data.regexp(r'^topup_overpay_int(\|[0-9a-f]{16})?$'))
 
     from .aurapay import start_aurapay_card_topup, start_aurapay_sbp_topup, start_aurapay_topup
 
-    dp.callback_query.register(start_aurapay_topup, F.data == 'topup_aurapay')
-    dp.callback_query.register(start_aurapay_sbp_topup, F.data == 'topup_aurapay_sbp')
-    dp.callback_query.register(start_aurapay_card_topup, F.data == 'topup_aurapay_card')
+    dp.callback_query.register(start_aurapay_topup, F.data.regexp(r'^topup_aurapay(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_aurapay_sbp_topup, F.data.regexp(r'^topup_aurapay_sbp(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_aurapay_card_topup, F.data.regexp(r'^topup_aurapay_card(\|[0-9a-f]{16})?$'))
 
     from .etoplatezhi import start_etoplatezhi_card_topup, start_etoplatezhi_sbp_topup, start_etoplatezhi_topup
 
-    dp.callback_query.register(start_etoplatezhi_topup, F.data == 'topup_etoplatezhi')
-    dp.callback_query.register(start_etoplatezhi_sbp_topup, F.data == 'topup_etoplatezhi_sbp')
-    dp.callback_query.register(start_etoplatezhi_card_topup, F.data == 'topup_etoplatezhi_card')
+    dp.callback_query.register(start_etoplatezhi_topup, F.data.regexp(r'^topup_etoplatezhi(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_etoplatezhi_sbp_topup, F.data.regexp(r'^topup_etoplatezhi_sbp(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(
+        start_etoplatezhi_card_topup, F.data.regexp(r'^topup_etoplatezhi_card(\|[0-9a-f]{16})?$')
+    )
 
     from .antilopay import (
         start_antilopay_card_topup,
@@ -1077,15 +1163,17 @@ def register_balance_handlers(dp: Dispatcher):
         start_antilopay_topup,
     )
 
-    dp.callback_query.register(start_antilopay_topup, F.data == 'topup_antilopay')
-    dp.callback_query.register(start_antilopay_sbp_topup, F.data == 'topup_antilopay_sbp')
-    dp.callback_query.register(start_antilopay_card_topup, F.data == 'topup_antilopay_card')
-    dp.callback_query.register(start_antilopay_sberpay_topup, F.data == 'topup_antilopay_sberpay')
+    dp.callback_query.register(start_antilopay_topup, F.data.regexp(r'^topup_antilopay(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_antilopay_sbp_topup, F.data.regexp(r'^topup_antilopay_sbp(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_antilopay_card_topup, F.data.regexp(r'^topup_antilopay_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(
+        start_antilopay_sberpay_topup, F.data.regexp(r'^topup_antilopay_sberpay(\|[0-9a-f]{16})?$')
+    )
 
     from .jupiter import start_jupiter_sbp_topup, start_jupiter_topup
 
-    dp.callback_query.register(start_jupiter_topup, F.data == 'topup_jupiter')
-    dp.callback_query.register(start_jupiter_sbp_topup, F.data == 'topup_jupiter_sbp')
+    dp.callback_query.register(start_jupiter_topup, F.data.regexp(r'^topup_jupiter(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_jupiter_sbp_topup, F.data.regexp(r'^topup_jupiter_sbp(\|[0-9a-f]{16})?$'))
 
     from .donut import (
         start_donut_card_topup,
@@ -1094,40 +1182,40 @@ def register_balance_handlers(dp: Dispatcher):
         start_donut_topup,
     )
 
-    dp.callback_query.register(start_donut_topup, F.data == 'topup_donut')
-    dp.callback_query.register(start_donut_card_topup, F.data == 'topup_donut_card')
-    dp.callback_query.register(start_donut_sbp_topup, F.data == 'topup_donut_sbp')
-    dp.callback_query.register(start_donut_sbp_qr_topup, F.data == 'topup_donut_sbp_qr')
+    dp.callback_query.register(start_donut_topup, F.data.regexp(r'^topup_donut(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_donut_card_topup, F.data.regexp(r'^topup_donut_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_donut_sbp_topup, F.data.regexp(r'^topup_donut_sbp(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_donut_sbp_qr_topup, F.data.regexp(r'^topup_donut_sbp_qr(\|[0-9a-f]{16})?$'))
 
     from .lava import start_lava_card_topup, start_lava_sbp_topup, start_lava_topup
 
-    dp.callback_query.register(start_lava_topup, F.data == 'topup_lava')
-    dp.callback_query.register(start_lava_card_topup, F.data == 'topup_lava_card')
-    dp.callback_query.register(start_lava_sbp_topup, F.data == 'topup_lava_sbp')
+    dp.callback_query.register(start_lava_topup, F.data.regexp(r'^topup_lava(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_lava_card_topup, F.data.regexp(r'^topup_lava_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_lava_sbp_topup, F.data.regexp(r'^topup_lava_sbp(\|[0-9a-f]{16})?$'))
 
     from .cashera import handle_cashera_method_selection, start_cashera_direct_method, start_cashera_payment
 
-    dp.callback_query.register(start_cashera_payment, F.data == 'topup_cashera')
+    dp.callback_query.register(start_cashera_payment, F.data.regexp(r'^topup_cashera(\|[0-9a-f]{16})?$'))
     dp.callback_query.register(handle_cashera_method_selection, F.data.startswith('cashera_method_'))
     dp.callback_query.register(start_cashera_direct_method, F.data.startswith('topup_cashera_m_'))
 
     from .cispay import start_cispay_card_topup, start_cispay_sbp_topup, start_cispay_topup
 
-    dp.callback_query.register(start_cispay_topup, F.data == 'topup_cispay')
-    dp.callback_query.register(start_cispay_card_topup, F.data == 'topup_cispay_card')
-    dp.callback_query.register(start_cispay_sbp_topup, F.data == 'topup_cispay_sbp')
+    dp.callback_query.register(start_cispay_topup, F.data.regexp(r'^topup_cispay(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_cispay_card_topup, F.data.regexp(r'^topup_cispay_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_cispay_sbp_topup, F.data.regexp(r'^topup_cispay_sbp(\|[0-9a-f]{16})?$'))
 
     from .tabpay import start_tabpay_card_topup, start_tabpay_sbp_topup, start_tabpay_topup
 
-    dp.callback_query.register(start_tabpay_topup, F.data == 'topup_tabpay')
-    dp.callback_query.register(start_tabpay_card_topup, F.data == 'topup_tabpay_card')
-    dp.callback_query.register(start_tabpay_sbp_topup, F.data == 'topup_tabpay_sbp')
+    dp.callback_query.register(start_tabpay_topup, F.data.regexp(r'^topup_tabpay(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_tabpay_card_topup, F.data.regexp(r'^topup_tabpay_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_tabpay_sbp_topup, F.data.regexp(r'^topup_tabpay_sbp(\|[0-9a-f]{16})?$'))
 
     from .paritypay import start_paritypay_card_topup, start_paritypay_sbp_topup, start_paritypay_topup
 
-    dp.callback_query.register(start_paritypay_topup, F.data == 'topup_paritypay')
-    dp.callback_query.register(start_paritypay_card_topup, F.data == 'topup_paritypay_card')
-    dp.callback_query.register(start_paritypay_sbp_topup, F.data == 'topup_paritypay_sbp')
+    dp.callback_query.register(start_paritypay_topup, F.data.regexp(r'^topup_paritypay(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_paritypay_card_topup, F.data.regexp(r'^topup_paritypay_card(\|[0-9a-f]{16})?$'))
+    dp.callback_query.register(start_paritypay_sbp_topup, F.data.regexp(r'^topup_paritypay_sbp(\|[0-9a-f]{16})?$'))
 
     from .mulenpay import check_mulenpay_payment_status
 

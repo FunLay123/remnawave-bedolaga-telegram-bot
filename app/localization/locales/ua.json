@@ -2061,6 +2061,7 @@
   "PAID_TRIAL_PAYMENT_DESC": "Пробна підписка на {days} днів",
   "REFERRAL_CODE_QUESTION": "\n🤝 <b>У вас є реферальний код або промокод?</b>\n\nЯкщо у вас є промокод або реферальне посилання від друга, введіть його зараз, щоб отримати бонус!\n\nВведіть код або натисніть \"Пропустити\":\n",
   "CHANGE_TARIFF_BUTTON": "📦 Тариф",
+  "CHECKOUT_PREPARE_ERROR": "⚠️ Не вдалося підготувати замовлення до оплати. Спробуйте ще раз за хвилину.",
   "TARIFF_PURCHASE_AFTER_PAYMENT_LINE": "\nПісля оплати: {amount}",
   "TARIFF_PURCHASE_ALREADY_ACTIVE": "Тариф «{name}» вже активний ({days} дн.). Продовжте через «Мої підписки».",
   "TARIFF_PURCHASE_ALREADY_ACTIVE_SUB": "❌ У вас вже є активна підписка на цей тариф",

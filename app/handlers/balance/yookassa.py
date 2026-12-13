@@ -12,7 +12,10 @@ from app.database.models import User
 from app.keyboards.inline import get_back_keyboard
 from app.keyboards.topup_amounts import get_topup_amount_keyboard
 from app.localization.texts import get_texts
-from app.services.payment_fallback_service import build_payment_fallback
+from app.services.payment_fallback_service import (
+    build_payment_fallback,
+    checkout_allows_alternative_payment,
+)
 from app.services.payment_service import PaymentService
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
@@ -35,10 +38,16 @@ async def _render_payment_fallback(callback: types.CallbackQuery, payment, faile
     if message is None:
         return
 
+    from app.services.subscription_invoice import checkout_token
+
+    token = checkout_token(getattr(payment, 'metadata_json', None))
+    if token and not await checkout_allows_alternative_payment(getattr(payment, 'user_id', None), token):
+        return
     text, keyboard = build_payment_fallback(
         getattr(payment, 'user', None),
         getattr(payment, 'amount_kopeks', 0) or 0,
         failed_method,
+        token,
     )
     try:
         await message.edit_text(text, reply_markup=keyboard, parse_mode='HTML')

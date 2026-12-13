@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
 from app.services.payment.payer_identity import payer_from_guest, resolve_user_payer
+from app.services.subscription_invoice import checkout_owns_result, invoice_metadata
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
 from app.utils.user_utils import format_referrer_info
@@ -104,6 +105,7 @@ class MulenPayPaymentMixin:
                 'amount_kopeks': amount_kopeks,
                 'description': description,
             }
+            metadata = invoice_metadata(metadata)
 
             local_payment = await payment_module.create_mulenpay_payment(
                 db=db,
@@ -378,7 +380,12 @@ class MulenPayPaymentMixin:
                     except Exception as error:
                         logger.error('Ошибка отправки уведомления о пополнении', display_name=display_name, error=error)
 
-                if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
+                if (
+                    getattr(self, 'bot', None)
+                    and user.telegram_id
+                    and settings.is_notifications_enabled()
+                    and not await checkout_owns_result(user.id, metadata)
+                ):
                     try:
                         keyboard = await self.build_topup_success_keyboard(user)
                         await self.bot.send_message(
@@ -396,10 +403,10 @@ class MulenPayPaymentMixin:
 
                 # Проверяем наличие сохраненной корзины для возврата к оформлению подписки
                 try:
-                    from app.services.payment.common import send_cart_notification_after_topup
+                    from app.services.payment.common import complete_topup_after_credit
 
-                    await send_cart_notification_after_topup(
-                        user, payment.amount_kopeks, db, getattr(self, 'bot', None)
+                    await complete_topup_after_credit(
+                        db, user, payment.amount_kopeks, getattr(self, 'bot', None), metadata
                     )
                 except Exception as e:
                     logger.error(

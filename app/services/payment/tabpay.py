@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
+from app.services.subscription_invoice import checkout_owns_result, invoice_metadata
 from app.services.tabpay_service import tabpay_service
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
@@ -158,6 +159,7 @@ class TabPayPaymentMixin:
             'type': 'balance_topup',
             'payment_method_type': payment_method_type,
         }
+        metadata = invoice_metadata(metadata)
 
         try:
             # Сетевой сбой на создании не приводит к дублю: клиент сверится по
@@ -577,7 +579,12 @@ class TabPayPaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки админ уведомления TabPay', error=error)
 
-        if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
+        if (
+            getattr(self, 'bot', None)
+            and user.telegram_id
+            and settings.is_notifications_enabled()
+            and not await checkout_owns_result(user.id, metadata)
+        ):
             try:
                 keyboard = await self.build_topup_success_keyboard(user)
                 await self.bot.send_message(
@@ -593,10 +600,11 @@ class TabPayPaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки уведомления пользователю TabPay', error=error)
 
+        credited_balance = user.balance_kopeks
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
 
-            await send_cart_notification_after_topup(user, payment.amount_kopeks, db, getattr(self, 'bot', None))
+            await complete_topup_after_credit(db, user, payment.amount_kopeks, getattr(self, 'bot', None), metadata)
         except Exception as error:
             logger.error(
                 'Ошибка при работе с сохраненной корзиной для пользователя',
@@ -607,7 +615,7 @@ class TabPayPaymentMixin:
 
         metadata['balance_change'] = {
             'old_balance': old_balance,
-            'new_balance': user.balance_kopeks,
+            'new_balance': credited_balance,
             'credited_at': datetime.now(UTC).isoformat(),
         }
         metadata['balance_credited'] = True

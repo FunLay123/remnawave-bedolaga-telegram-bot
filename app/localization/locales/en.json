@@ -2064,6 +2064,7 @@
   "ADMIN_USER_REFERRALS_UPDATED": "✅ The referral list has been updated.",
   "ADMIN_USERS_FILTER_POTENTIAL_CUSTOMERS_TITLE": "💰 Potential customers",
   "CHANGE_TARIFF_BUTTON": "📦 Plan",
+  "CHECKOUT_PREPARE_ERROR": "⚠️ Could not prepare the order for payment. Please try again in a minute.",
   "TARIFF_PURCHASE_AFTER_PAYMENT_LINE": "\nAfter payment: {amount}",
   "TARIFF_PURCHASE_ALREADY_ACTIVE": "Plan \"{name}\" is already active ({days} days). Renew it via \"My subscriptions\".",
   "TARIFF_PURCHASE_ALREADY_ACTIVE_SUB": "❌ You already have an active subscription for this plan",

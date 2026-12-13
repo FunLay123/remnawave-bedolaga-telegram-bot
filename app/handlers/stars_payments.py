@@ -630,6 +630,16 @@ async def handle_successful_payment(message: types.Message, db: AsyncSession, st
                 )
                 return
 
+            # Явный чекаут: единственный итоговый экран «Подписка ...» уже
+            # отправил finish_checkout из пост-обработки зачисления.
+            if result.checkout_handled:
+                logger.info(
+                    '✅ Stars платёж завершил привязанный чекаут — экран пополнения не дублирую',
+                    user_id=user.id,
+                    total_amount=payment.total_amount,
+                )
+                return
+
             # simple_sub_ — оплата подписки, а не пополнение баланса. Свой экран
             # «Подписка активирована» уже отправил process_stars_payment; второй,
             # «Баланс пополнен», здесь был бы ложью и дублем.

@@ -1013,6 +1013,7 @@
   "CHANGE_DEVICES_SUCCESS_INCREASE": "\n    ✅ Количество устройств увеличено!\n\n    📱 Было: {old_count} → Стало: {new_count}\n    💰 Списано: {amount}\n    ",
   "CHANGE_DEVICES_TITLE": "📱 Изменение количества устройств",
   "CHANGE_TARIFF_BUTTON": "📦 Тариф",
+  "CHECKOUT_PREPARE_ERROR": "⚠️ Не удалось подготовить заказ к оплате. Попробуйте ещё раз через минуту.",
   "TARIFF_PURCHASE_AFTER_PAYMENT_LINE": "\nПосле оплаты: {amount}",
   "TARIFF_PURCHASE_ALREADY_ACTIVE": "Тариф «{name}» уже активен ({days} дн.). Продлите через \"Мои подписки\".",
   "TARIFF_PURCHASE_ALREADY_ACTIVE_SUB": "❌ У вас уже есть активная подписка на этот тариф",

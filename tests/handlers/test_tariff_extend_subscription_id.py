@@ -22,18 +22,14 @@ def _callbacks(keyboard) -> list[str]:
     return [btn.callback_data for row in keyboard.inline_keyboard for btn in row]
 
 
-def test_confirm_keyboard_puts_subscription_id_first_period_last():
-    kb = get_tariff_extend_confirm_keyboard(subscription_id=22, tariff_id=2, period=30, language='ru')
+def test_confirm_keyboard_uses_immutable_quote_instead_of_order_fields():
+    quote = 'abcdef1234567890'
+    kb = get_tariff_extend_confirm_keyboard(subscription_id=22, tariff_id=2, period=30, language='ru', quote_id=quote)
     cbs = _callbacks(kb)
-    assert 'tariff_ext_confirm:22:2:30' in cbs
-
-    # The renewal callback must parse to (sub_id=22, tariff_id=2, period=30) —
-    # the OLD format 'tariff_ext_confirm:2:30' made parts[-1]=30 look like a sub_id.
-    confirm = next(c for c in cbs if c.startswith('tariff_ext_confirm:'))
-    parts = confirm.split(':')
-    assert parts[1] == '22'  # subscription_id (explicit)
-    assert parts[2] == '2'  # tariff_id
-    assert parts[3] == '30'  # period (last — no longer mistaken for a sub_id)
+    assert f'tariff_ext_confirm:{quote}' in cbs
+    # Order identity lives in the stored quote; the callback cannot be repointed
+    # to another subscription by editing trailing segments.
+    assert not any(c.startswith('tariff_ext_confirm:22:') for c in cbs)
 
 
 def test_extend_keyboard_embeds_subscription_id_before_tariff_and_period():

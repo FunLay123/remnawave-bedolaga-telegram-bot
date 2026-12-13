@@ -1507,6 +1507,7 @@ def get_subscription_period_keyboard(
     user: User | None = None,
     *,
     back_callback: str = 'back_to_menu',
+    callback_prefix: str = 'period_',
 ) -> InlineKeyboardMarkup:
     """
     Generate subscription period selection keyboard with personalized pricing.
@@ -1514,6 +1515,10 @@ def get_subscription_period_keyboard(
     Args:
         language: User's language code
         user: User object for personalized discounts (None = default discounts)
+        back_callback: Callback of the back button
+        callback_prefix: Prefix of the period callbacks.  The read-only stale
+            screen uses its own prefix so that its buttons do not depend on the
+            FSM state of a live order.
 
     Returns:
         InlineKeyboardMarkup with period buttons showing personalized prices
@@ -1558,7 +1563,7 @@ def get_subscription_period_keyboard(
             [
                 InlineKeyboardButton(
                     text=button_text,
-                    callback_data=f'period_{days}',
+                    callback_data=f'{callback_prefix}{days}',
                     icon_custom_emoji_id=button_icon,
                 )
             ]
@@ -1566,7 +1571,7 @@ def get_subscription_period_keyboard(
 
     # Кнопка "Простая покупка" была убрана из выбора периода подписки
 
-    pad_button_labels(keyboard, ('period_',))
+    pad_button_labels(keyboard, (callback_prefix,))
     keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)])
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard)

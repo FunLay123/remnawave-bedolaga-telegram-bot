@@ -11,6 +11,7 @@ from app.keyboards.inline import get_back_keyboard
 from app.keyboards.topup_amounts import get_topup_amount_keyboard
 from app.localization.texts import get_texts
 from app.services.payment_service import PaymentService
+from app.services.subscription_invoice import invoice_payload
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
 from app.utils.notification_emoji import style_notification_text
@@ -145,7 +146,7 @@ async def process_cryptobot_payment_amount(
             amount_usd=amount_usd,
             asset=settings.CRYPTOBOT_DEFAULT_ASSET,
             description=f'Пополнение баланса на {amount_rubles:.0f} ₽ ({amount_usd:.2f} USD)',
-            payload=f'balance_{db_user.id}_{amount_kopeks}',
+            payload=invoice_payload(f'balance_{db_user.id}_{amount_kopeks}'),
         )
 
         if not payment_result:

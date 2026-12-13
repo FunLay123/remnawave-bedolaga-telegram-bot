@@ -13,6 +13,7 @@ from app.keyboards.inline import get_back_keyboard
 from app.keyboards.topup_amounts import get_topup_amount_keyboard
 from app.localization.texts import get_texts
 from app.services.payment_service import PaymentService
+from app.services.subscription_invoice import bind_buttons, current_checkout_token, invoice_context, split_checkout
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
 from app.utils.notification_emoji import style_notification_text
@@ -72,6 +73,7 @@ async def _prompt_amount(
     )
 
     keyboard = await get_topup_amount_keyboard('platega', db_user.language, back_callback='balance_topup')
+    keyboard = bind_buttons(keyboard, current_checkout_token())
 
     await message.edit_text(message_text, reply_markup=keyboard, parse_mode='HTML')
 
@@ -129,11 +131,15 @@ async def start_platega_payment(
         return
 
     await state.update_data(payment_method='platega')
+    _, checkout_token = split_checkout(callback.data)
+    if checkout_token:
+        await state.update_data(checkout_token=checkout_token)
     data = await state.get_data()
     has_pending_amount = bool(int(data.get('platega_pending_amount') or 0))
 
     if len(active_methods) == 1:
-        await _prompt_amount(callback.message, db_user, state, active_methods[0])
+        with invoice_context(checkout_token):
+            await _prompt_amount(callback.message, db_user, state, active_methods[0])
         await callback.answer()
         return
 
@@ -155,7 +161,7 @@ async def start_platega_payment(
 
     await callback.message.edit_text(
         payment_submethod_text(settings.get_platega_display_name()),
-        reply_markup=types.InlineKeyboardMarkup(inline_keyboard=method_buttons),
+        reply_markup=bind_buttons(types.InlineKeyboardMarkup(inline_keyboard=method_buttons), checkout_token),
         parse_mode='HTML',
     )
     if not has_pending_amount:
@@ -169,8 +175,9 @@ async def handle_platega_method_selection(
     db_user: User,
     state: FSMContext,
 ):
+    base_data, checkout_token = split_checkout(callback.data)
     try:
-        method_code = int(callback.data.rsplit('_', 1)[-1])
+        method_code = int(base_data.rsplit('_', 1)[-1])
     except ValueError:
         await callback.answer('❌ Некорректный способ оплаты', show_alert=True)
         return
@@ -179,7 +186,8 @@ async def handle_platega_method_selection(
         await callback.answer('⚠️ Этот способ сейчас недоступен', show_alert=True)
         return
 
-    await _prompt_amount(callback.message, db_user, state, method_code)
+    with invoice_context(checkout_token):
+        await _prompt_amount(callback.message, db_user, state, method_code)
     await callback.answer()
 
 
@@ -192,12 +200,12 @@ async def start_platega_direct_method(
     """Handle direct Platega method selection from the main payment screen (inline mode)."""
     texts = get_texts(db_user.language)
 
+    base_data, direct_token = split_checkout(callback.data)
     try:
-        method_code = int(callback.data.removeprefix('topup_platega_m'))
+        method_code = int((base_data or '').removeprefix('topup_platega_m'))
     except (ValueError, IndexError):
         await callback.answer('❌ Некорректный способ оплаты', show_alert=True)
         return
-
     if getattr(db_user, 'restriction_topup', False):
         reason = html.escape(getattr(db_user, 'restriction_reason', None) or 'Действие ограничено администратором')
         support_url = settings.get_support_contact_url()
@@ -228,7 +236,8 @@ async def start_platega_direct_method(
         await callback.answer('⚠️ Этот способ сейчас недоступен', show_alert=True)
         return
 
-    await _prompt_amount(callback.message, db_user, state, method_code)
+    with invoice_context(direct_token):
+        await _prompt_amount(callback.message, db_user, state, method_code)
     await callback.answer()
 
 

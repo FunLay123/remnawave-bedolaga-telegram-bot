@@ -351,6 +351,9 @@ class CryptoBotPaymentMixin:
                 user_notification: _UserNotificationPayload | None = None
 
                 bot_instance = getattr(self, 'bot', None)
+                from app.services.subscription_invoice import checkout_owns_result, payload_metadata
+
+                checkout_metadata = payload_metadata(getattr(updated_payment, 'payload', ''), user.id)
                 if bot_instance:
                     admin_notification = _AdminNotificationContext(
                         user_id=user.id,
@@ -367,7 +370,9 @@ class CryptoBotPaymentMixin:
                             old_balance + amount_kopeks,
                             old_balance,
                         )
-                        if settings.is_notifications_enabled():
+                        if settings.is_notifications_enabled() and not await checkout_owns_result(
+                            user.id, checkout_metadata
+                        ):
                             user_notification = _UserNotificationPayload(
                                 telegram_id=user.telegram_id,
                                 text=message_text,
@@ -387,9 +392,15 @@ class CryptoBotPaymentMixin:
 
                 # Проверяем наличие сохраненной корзины для возврата к оформлению подписки
                 try:
-                    from app.services.payment.common import send_cart_notification_after_topup
+                    from app.services.payment.common import complete_topup_after_credit
 
-                    await send_cart_notification_after_topup(user, amount_kopeks, db, bot_instance)
+                    await complete_topup_after_credit(
+                        db,
+                        user,
+                        amount_kopeks,
+                        bot_instance,
+                        checkout_metadata,
+                    )
                 except Exception as error:
                     logger.error(
                         'Ошибка при работе с сохраненной корзиной для пользователя',

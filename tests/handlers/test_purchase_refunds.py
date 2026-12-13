@@ -14,6 +14,33 @@ import app.handlers.subscription.tariff_purchase as tariff_mod
 from app.services.pricing_engine import PricingEngine, pricing_engine
 
 
+QUOTE_ID = 'abcdef1234567890'
+BOUND_TOKEN = 'aaaaaaaaaaaaaaaa'
+
+
+def _use_extend_quote(monkeypatch) -> str:
+    quote = {
+        'user_id': 7,
+        'action': 'tariff_extend',
+        'tariff_id': 42,
+        'period_days': 30,
+        'subscription_id': 10,
+        'match_without_subscription': False,
+        'max_price_kopeks': 10_000,
+        'bound_checkout_token': BOUND_TOKEN,
+    }
+
+    async def fake_load(user_id, quote_id):
+        return dict(quote) if quote_id == QUOTE_ID else None
+
+    monkeypatch.setattr(tariff_mod, 'load_manual_quote', fake_load)
+    monkeypatch.setattr(tariff_mod, 'delete_manual_quote', AsyncMock())
+    monkeypatch.setattr(tariff_mod, 'begin_manual_checkout', AsyncMock(return_value=(BOUND_TOKEN, False)))
+    monkeypatch.setattr(tariff_mod, 'finish_manual_checkout', AsyncMock())
+    monkeypatch.setattr(tariff_mod, 'release_manual_checkout', AsyncMock())
+    return f'tariff_ext_confirm:{QUOTE_ID}'
+
+
 def _callback(data: str) -> SimpleNamespace:
     return SimpleNamespace(
         data=data,
@@ -86,7 +113,7 @@ async def test_tariff_extend_commits_charge_and_extension_atomically(monkeypatch
 
     db = AsyncMock()
     await inspect.unwrap(tariff_mod.confirm_tariff_extend)(
-        _callback('tariff_ext_confirm:10:42:30'),
+        _callback(_use_extend_quote(monkeypatch)),
         user,
         db,
         MagicMock(),

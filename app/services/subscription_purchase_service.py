@@ -999,6 +999,20 @@ class MiniAppSubscriptionPurchaseService:
         context: PurchaseOptionsContext,
         pricing: PurchasePricingResult,
     ) -> dict[str, Any]:
+        try:
+            return await self._submit_purchase(db, context, pricing)
+        except Exception:
+            # A failure after the flushed debit must leave no pending charge.
+            # A rollback after an already committed purchase is a no-op.
+            await db.rollback()
+            raise
+
+    async def _submit_purchase(
+        self,
+        db: AsyncSession,
+        context: PurchaseOptionsContext,
+        pricing: PurchasePricingResult,
+    ) -> dict[str, Any]:
         user = context.user
         texts = get_texts(getattr(user, 'language', None))
 
@@ -1015,24 +1029,36 @@ class MiniAppSubscriptionPurchaseService:
                 )
             )
 
-        description = f'Покупка подписки на {pricing.selection.period.days} дней'
-        success = await subtract_user_balance(
-            db,
-            user,
-            pricing.final_total,
-            description,
-            consume_promo_offer=pricing.promo_discount_value > 0,
-            mark_as_paid_subscription=True,
-        )
-        if not success:
-            raise PurchaseBalanceError(
-                texts.t(
-                    'MINIAPP_PURCHASE_STATUS_INSUFFICIENT',
-                    'Not enough funds on balance',
-                )
+        try:
+            description = f'Покупка подписки на {pricing.selection.period.days} дней'
+            # Do not commit the debit on its own: the subscription row must be
+            # written in the same transaction.  A failure below rolls the debit
+            # back, so the user never pays for a subscription that was not created.
+            success = await subtract_user_balance(
+                db,
+                user,
+                pricing.final_total,
+                description,
+                consume_promo_offer=pricing.promo_discount_value > 0,
+                mark_as_paid_subscription=True,
+                commit=False,
             )
+            if not success:
+                await db.rollback()
+                raise PurchaseBalanceError(
+                    texts.t(
+                        'MINIAPP_PURCHASE_STATUS_INSUFFICIENT',
+                        'Not enough funds on balance',
+                    )
+                )
 
-        await db.refresh(user)
+            await db.refresh(user)
+        except PurchaseBalanceError:
+            raise
+        except Exception:
+            # The debit (if already flushed) must not survive a failed purchase.
+            await db.rollback()
+            raise
 
         subscription = context.subscription
         if subscription is not None and getattr(subscription, 'id', None):
@@ -1164,7 +1190,11 @@ class MiniAppSubscriptionPurchaseService:
                 device_limit=pricing.selection.devices,
                 connected_squads=pricing.selection.servers,
                 update_server_counters=False,
+                commit=False,
             )
+            # Commit the flushed debit together with the new subscription.
+            await db.commit()
+            await db.refresh(subscription)
 
         if pricing.server_ids:
             try:

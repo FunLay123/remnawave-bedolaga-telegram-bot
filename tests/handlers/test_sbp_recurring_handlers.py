@@ -442,16 +442,25 @@ def test_tariff_confirm_keyboard_shows_sbp_button_when_gate_on(monkeypatch):
     from app.handlers.subscription.tariff_purchase import get_tariff_confirm_keyboard
 
     _gate(monkeypatch, True)
-    callbacks = _keyboard_callbacks(get_tariff_confirm_keyboard(5, 30, 'ru'))
+    quote = 'abcdef1234567890'
+    callbacks = _keyboard_callbacks(get_tariff_confirm_keyboard(5, 30, 'ru', quote_id=quote))
     assert 'tariff_sbp:5' in callbacks
-    assert 'tariff_confirm:5:30' in callbacks
+    assert f'tariff_confirm:{quote}' in callbacks
+
+
+def test_tariff_confirm_keyboard_omits_chargeable_button_without_quote(monkeypatch):
+    from app.handlers.subscription.tariff_purchase import get_tariff_confirm_keyboard
+
+    _gate(monkeypatch, True)
+    callbacks = _keyboard_callbacks(get_tariff_confirm_keyboard(5, 30, 'ru'))
+    assert not any(cb.startswith('tariff_confirm:') for cb in callbacks)
 
 
 def test_tariff_confirm_keyboard_hides_sbp_button_when_gate_off(monkeypatch):
     from app.handlers.subscription.tariff_purchase import get_tariff_confirm_keyboard
 
     _gate(monkeypatch, False)
-    callbacks = _keyboard_callbacks(get_tariff_confirm_keyboard(5, 30, 'ru'))
+    callbacks = _keyboard_callbacks(get_tariff_confirm_keyboard(5, 30, 'ru', quote_id='abcdef1234567890'))
     assert not any(cb.startswith('tariff_sbp:') for cb in callbacks)
 
 

@@ -28,6 +28,7 @@ from app.keyboards.inline import (
     get_happ_download_button_row,
     get_insufficient_balance_keyboard,
     get_insufficient_balance_keyboard_with_cart,
+    get_payment_methods_keyboard,
     get_payment_methods_keyboard_with_cart,
     get_subscription_confirm_keyboard,
     get_subscription_confirm_keyboard_with_cart,
@@ -48,6 +49,16 @@ from app.services.subscription_checkout_service import (
     save_subscription_checkout_draft,
     should_offer_checkout_resume,
 )
+from app.services.subscription_invoice import (
+    begin_manual_checkout,
+    bind_buttons,
+    checkout_screen_binding,
+    clear_checkout_state,
+    finish_manual_checkout,
+    release_manual_checkout,
+    resolve_manual_checkout_token,
+    save_checkout,
+)
 from app.services.subscription_service import SubscriptionService
 from app.services.trial_activation_service import (
     TrialPaymentChargeFailed,
@@ -65,6 +76,64 @@ from app.utils.photo_message import edit_or_answer_photo
 
 
 logger = structlog.get_logger(__name__)
+
+
+class _QuietCallback:
+    """Delegate to a real callback but swallow its ``answer`` calls.
+
+    A screen that answers exactly once outside the reused handlers wraps the
+    real callback in this proxy; the handlers keep their normal
+    ``await callback.answer()`` and stay unchanged.
+    """
+
+    def __init__(self, callback):
+        self._callback = callback
+
+    def __getattr__(self, name):
+        return getattr(self._callback, name)
+
+    async def answer(self, *args, **kwargs):
+        return None
+
+
+def _same_optional_int(left: object, right: object) -> bool:
+    """Compare an FSM/mutable value with the captured order identity."""
+    if left is None or right is None:
+        return left is None and right is None
+    try:
+        return int(left) == int(right)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def _binding_matches(stored: dict | None, expected: dict) -> bool:
+    if not isinstance(stored, dict):
+        return False
+    return (
+        stored.get('action') == expected.get('action')
+        and _same_optional_int(stored.get('subscription_id'), expected.get('subscription_id'))
+        and _same_optional_int(stored.get('tariff_id'), expected.get('tariff_id'))
+        and _same_optional_int(stored.get('period_days'), expected.get('period_days'))
+        and _same_optional_int(stored.get('message_id'), expected.get('message_id'))
+    )
+
+
+async def _claim_screen_checkout(callback, user_id, data, binding, *, renewal=False):
+    message_id = getattr(callback.message, 'message_id', None)
+    expected = {**binding, 'message_id': message_id}
+    stored_token = data.get('checkout_id') if _binding_matches(data.get('checkout_binding'), expected) else None
+    try:
+        token = await resolve_manual_checkout_token(
+            user_id,
+            **binding,
+            stored_token=stored_token,
+            message_id=message_id,
+            cart_modes={'extend'} if renewal else None,
+        )
+    except Exception:
+        logger.exception('Не удалось проверить заказ перед списанием', user_id=user_id)
+        return None, True
+    return await begin_manual_checkout(user_id, token)
 
 
 async def _resolve_subscription(callback, db_user, db, state=None):
@@ -111,7 +180,7 @@ from app.handlers.simple_subscription import (
     _calculate_simple_subscription_price,
     _get_simple_subscription_payment_keyboard,
 )
-from app.states import SubscriptionStates
+from app.states import BalanceStates, SubscriptionStates
 from app.utils.price_display import PriceInfo, format_price_text
 from app.utils.pricing_utils import (
     calculate_months_from_days,
@@ -1383,68 +1452,11 @@ async def activate_trial(
     await callback.answer()
 
 
-async def start_subscription_purchase(
-    callback: types.CallbackQuery,
-    state: FSMContext,
-    db_user: User,
-    db: AsyncSession,
-):
-    texts = get_texts(db_user.language)
-    back_callback = (
-        'menu_subscription'
-        if getattr(callback, 'data', None) in {'subscription_buy', 'subscription_upgrade'}
-        else 'back_to_menu'
-    )
+STALE_PERIOD_CALLBACK_PREFIX = 'stale_period_'
 
-    # В режиме тарифов показываем тарифы, если они реально есть.
-    # Если оператор включил tariffs, но активных тарифов не создал, не оставляем
-    # пользователя на пустом экране «Нет доступных тарифов»: ведём в классический
-    # выбор дней. Подписку/триал с tariff_id не трогаем — для неё тарифный поток
-    # остаётся единственным корректным.
-    if settings.is_tariffs_mode():
-        existing_subscription = getattr(db_user, 'subscription', None)
-        has_tariff_bound_subscription = bool(getattr(existing_subscription, 'tariff_id', None))
-        if settings.is_multi_tariff_enabled() or has_tariff_bound_subscription:
-            from .tariff_purchase import show_tariffs_list
 
-            await show_tariffs_list(callback, db_user, db, state, back_callback=back_callback)
-            return
-
-        from app.database.crud.tariff import get_all_active_tariffs
-
-        try:
-            active_tariffs = await get_all_active_tariffs(db)
-        except Exception as error:
-            logger.warning(
-                'Не удалось проверить наличие тарифов, показываем классические дни',
-                telegram_id=db_user.telegram_id,
-                error=error,
-            )
-            active_tariffs = []
-
-        if active_tariffs:
-            from .tariff_purchase import show_tariffs_list
-
-            await show_tariffs_list(callback, db_user, db, state, back_callback=back_callback)
-            return
-
-        logger.warning(
-            'SALES_MODE=tariffs, но активных тарифов нет — показываем классический выбор дней',
-            telegram_id=db_user.telegram_id,
-        )
-
-    keyboard = get_subscription_period_keyboard(db_user.language, db_user, back_callback=back_callback)
-    prompt_text = await _build_subscription_period_prompt(db_user, texts, db)
-
-    await _edit_message_text_or_caption(
-        callback.message,
-        prompt_text,
-        keyboard,
-    )
-
-    # This path is reached in classic mode, or in tariffs mode when there are no
-    # active tariffs to show. Multi-tariff always redirects to show_tariffs_list
-    # above, so db_user.subscription is safe for the single-subscription fallback.
+def _initial_classic_purchase_data(db_user: User) -> dict:
+    """FSM data of a fresh classic purchase before a period is chosen."""
     subscription = getattr(db_user, 'subscription', None)
 
     if settings.is_devices_selection_enabled():
@@ -1465,9 +1477,148 @@ async def start_subscription_purchase(
     else:
         initial_data['traffic_gb'] = None
 
+    return initial_data
+
+
+async def _classic_days_are_available(db_user: User, db: AsyncSession) -> bool:
+    """Whether a fresh purchase currently goes to classic day selection.
+
+    In tariffs mode the tariff screens win whenever they can show something:
+    multi-tariff, a tariff-bound subscription, or at least one active tariff.
+    Only an empty tariff catalogue falls back to classic days.  Read-only: no
+    FSM, cart or quote is touched.
+    """
+    if not settings.is_tariffs_mode():
+        return True
+
+    existing_subscription = getattr(db_user, 'subscription', None)
+    has_tariff_bound_subscription = bool(getattr(existing_subscription, 'tariff_id', None))
+    if settings.is_multi_tariff_enabled() or has_tariff_bound_subscription:
+        return False
+
+    from app.database.crud.tariff import get_all_active_tariffs
+
+    try:
+        active_tariffs = await get_all_active_tariffs(db)
+    except Exception as error:
+        logger.warning(
+            'Не удалось проверить наличие тарифов, показываем классические дни',
+            telegram_id=getattr(db_user, 'telegram_id', None),
+            error=error,
+        )
+        return True
+
+    return not active_tariffs
+
+
+async def start_subscription_purchase(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    db_user: User,
+    db: AsyncSession,
+    *,
+    allow_new_message: bool = True,
+    create_checkout: bool = True,
+    bind_state: bool = True,
+    route_tariff_id: int | None = None,
+) -> bool:
+    """Show the entry of the classic/tariff purchase flow.
+
+    ``bind_state=False`` forbids FSM writes: it is used to redraw the screen of
+    an expired order.  The classic period screen then uses dedicated callbacks
+    (``STALE_PERIOD_CALLBACK_PREFIX``) so its buttons stay functional without
+    binding this flow until the user explicitly picks a period.
+
+    ``route_tariff_id`` restores the exact tariff period screen of the expired
+    order instead of starting from the tariff list.
+    """
+    texts = get_texts(db_user.language)
+    back_callback = (
+        'menu_subscription'
+        if getattr(callback, 'data', None) in {'subscription_buy', 'subscription_upgrade'}
+        else 'back_to_menu'
+    )
+
+    # В режиме тарифов показываем тарифы, если они реально есть.
+    # Если оператор включил tariffs, но активных тарифов не создал, не оставляем
+    # пользователя на пустом экране «Нет доступных тарифов»: ведём в классический
+    # выбор дней. Подписку/триал с tariff_id не трогаем — для неё тарифный поток
+    # остаётся единственным корректным.
+    if settings.is_tariffs_mode():
+        if route_tariff_id is not None:
+            # Restore the exact period screen of the expired order.
+            from .tariff_purchase import show_tariff_period_screen
+
+            if await show_tariff_period_screen(
+                callback,
+                db_user,
+                db,
+                state,
+                route_tariff_id,
+                create_checkout=create_checkout,
+                back_callback=back_callback,
+            ):
+                return True
+
+        if not await _classic_days_are_available(db_user, db):
+            from .tariff_purchase import show_tariffs_list
+
+            await show_tariffs_list(
+                callback,
+                db_user,
+                db,
+                state,
+                back_callback=back_callback,
+                create_checkout=create_checkout,
+            )
+            return True
+
+        logger.warning(
+            'SALES_MODE=tariffs, но активных тарифов нет — показываем классический выбор дней',
+            telegram_id=db_user.telegram_id,
+        )
+
+    if not bind_state:
+        # Stale button of an expired order while another order is live.  The
+        # normal period screen is bound to ``SubscriptionStates.selecting_period``;
+        # writing that state would end the live order's typed-amount prompt and
+        # rebuild its cart.  Render the same periods with dedicated callbacks
+        # instead: the tap itself writes nothing, and an explicit period choice
+        # starts a fresh checkout (``resume_stale_classic_period``).
+        keyboard = get_subscription_period_keyboard(
+            db_user.language,
+            db_user,
+            back_callback=back_callback,
+            callback_prefix=STALE_PERIOD_CALLBACK_PREFIX,
+        )
+        prompt_text = await _build_subscription_period_prompt(db_user, texts, db)
+        await _edit_message_text_or_caption(
+            callback.message,
+            prompt_text,
+            keyboard,
+            allow_new_message=allow_new_message,
+        )
+        return True
+
+    keyboard = get_subscription_period_keyboard(db_user.language, db_user, back_callback=back_callback)
+    prompt_text = await _build_subscription_period_prompt(db_user, texts, db)
+
+    await _edit_message_text_or_caption(
+        callback.message,
+        prompt_text,
+        keyboard,
+        allow_new_message=allow_new_message,
+    )
+
+    # This path is reached in classic mode, or in tariffs mode when there are no
+    # active tariffs to show. Multi-tariff always redirects to show_tariffs_list
+    # above, so db_user.subscription is safe for the single-subscription fallback.
+    initial_data = _initial_classic_purchase_data(db_user)
+
     await state.set_data(initial_data)
     await state.set_state(SubscriptionStates.selecting_period)
     await callback.answer()
+    return True
 
 
 async def _edit_message_text_or_caption(
@@ -1475,16 +1626,23 @@ async def _edit_message_text_or_caption(
     text: str,
     reply_markup: InlineKeyboardMarkup,
     parse_mode: str | None = 'HTML',
+    *,
+    allow_new_message: bool = True,
 ) -> None:
-    """Edits message text when possible, falls back to caption or re-sends message."""
+    """Edits message text when possible.
+
+    ``allow_new_message=False`` is used by the stale-checkout screen: the old
+    message must be replaced in place, never duplicated by a new chat message.
+    """
 
     # Если сообщение недоступно, отправляем новое
     if isinstance(message, InaccessibleMessage):
-        await message.answer(
-            text,
-            reply_markup=reply_markup,
-            parse_mode=parse_mode,
-        )
+        if allow_new_message:
+            await message.answer(
+                text,
+                reply_markup=reply_markup,
+                parse_mode=parse_mode,
+            )
         return
 
     try:
@@ -1508,6 +1666,8 @@ async def _edit_message_text_or_caption(
                 )
                 return
 
+            if not allow_new_message:
+                return
             await message.delete()
             await message.answer(
                 text,
@@ -1525,6 +1685,22 @@ async def save_cart_and_redirect_to_topup(
     texts = get_texts(db_user.language)
     data = await state.get_data()
 
+    if not settings.is_subscription_auto_checkout_enabled():
+        # Ordinary deposit UI: no cart, no checkout marker, no promise that the
+        # purchase resumes by itself.  Already-issued invoices are handled
+        # elsewhere and stay unaffected by this switch.
+        await clear_checkout_state(state, finish_input=True)
+        await callback.message.edit_text(
+            f'💰 Недостаточно средств для оформления подписки\n\n'
+            f'Требуется: {texts.format_price(missing_amount, round_kopeks=False)}\n'
+            f'У вас: {texts.format_price(db_user.balance_kopeks, round_kopeks=False)}\n\n'
+            f'Пополните баланс и вернитесь к оформлению подписки.\n\n'
+            f'Выберите способ пополнения:',
+            reply_markup=get_payment_methods_keyboard(missing_amount, db_user.language),
+            parse_mode='HTML',
+        )
+        return
+
     # Сохраняем данные корзины в Redis
     cart_data = {
         **data,
@@ -1534,7 +1710,19 @@ async def save_cart_and_redirect_to_topup(
         'user_id': db_user.id,
     }
 
-    await user_cart_service.save_user_cart(db_user.id, cart_data)
+    token = await save_checkout(db_user.id, cart_data, message_id=getattr(callback.message, 'message_id', None))
+    if not token:
+        await callback.message.edit_text(
+            '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
+            reply_markup=get_back_keyboard(db_user.language),
+            parse_mode='HTML',
+        )
+        return
+
+    await state.update_data(
+        checkout_id=token,
+        checkout_binding=checkout_screen_binding(cart_data, getattr(callback.message, 'message_id', None)),
+    )
 
     await callback.message.edit_text(
         f'💰 Недостаточно средств для оформления подписки\n\n'
@@ -1542,9 +1730,12 @@ async def save_cart_and_redirect_to_topup(
         f'У вас: {texts.format_price(db_user.balance_kopeks, round_kopeks=False)}\n\n'
         f'После пополнения оформление продолжится автоматически.\n\n'
         f'Выберите способ пополнения:',
-        reply_markup=get_payment_methods_keyboard_with_cart(
-            db_user.language,
-            missing_amount,
+        reply_markup=bind_buttons(
+            get_payment_methods_keyboard_with_cart(
+                db_user.language,
+                missing_amount,
+            ),
+            token,
         ),
         parse_mode='HTML',
     )
@@ -1654,9 +1845,12 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
 
     if total_price > 0 and db_user.balance_kopeks < total_price:
         missing_amount = total_price - db_user.balance_kopeks
-        insufficient_keyboard = get_insufficient_balance_keyboard_with_cart(
-            db_user.language,
-            missing_amount,
+        insufficient_keyboard = bind_buttons(
+            get_insufficient_balance_keyboard_with_cart(
+                db_user.language,
+                missing_amount,
+            ),
+            cart_data.get('checkout_id'),
         )
         insufficient_text = (
             f'❌ Все еще недостаточно средств\n\n'
@@ -1716,7 +1910,7 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
     summary_lines.extend(
         [
             '',
-            f'💎 Общая стоимость: {texts.format_price(total_price)}',
+            f'💎 Общая стоимость: {texts.format_price(total_price, round_kopeks=False)}',
             '',
             'Подтверждаете покупку?',
         ]
@@ -1724,7 +1918,13 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
 
     summary_text = '\n'.join(summary_lines)
 
-    # Устанавливаем данные в FSM для продолжения процесса
+    # Устанавливаем данные в FSM для продолжения процесса.  A resumed cart may
+    # already carry its own provider checkout; keep that identity together with
+    # the token so the confirm handler does not have to search live carts.
+    if prepared_cart_data.get('checkout_id'):
+        prepared_cart_data['checkout_binding'] = checkout_screen_binding(
+            prepared_cart_data, getattr(callback.message, 'message_id', None)
+        )
     await state.set_data(prepared_cart_data)
     await state.set_state(SubscriptionStates.confirming_purchase)
 
@@ -1741,6 +1941,8 @@ async def handle_extend_subscription(
     db_user: User,
     db: AsyncSession,
     state: FSMContext = None,
+    *,
+    target_subscription: Subscription | None = None,
 ):
     # Проверяем, доступно ли сообщение для редактирования
     if isinstance(callback.message, InaccessibleMessage):
@@ -1749,7 +1951,11 @@ async def handle_extend_subscription(
 
     texts = get_texts(db_user.language)
 
-    if settings.is_multi_tariff_enabled():
+    if target_subscription is not None:
+        # Stale payment button: the route names the exact subscription whose
+        # renewal screen was on that message.  Never resolve another one.
+        subscription = target_subscription
+    elif settings.is_multi_tariff_enabled():
         subscription, _sub_id = await _resolve_subscription(callback, db_user, db, state)
         if subscription is None:
             return
@@ -1909,7 +2115,9 @@ async def handle_extend_subscription(
 
         prices_text += (
             format_price_text(
-                period_label=period_display, price_info=price_info_obj, format_price_func=texts.format_price
+                period_label=period_display,
+                price_info=price_info_obj,
+                format_price_func=lambda value: texts.format_price(value, round_kopeks=False),
             )
             + '\n'
         )
@@ -2060,7 +2268,7 @@ async def confirm_extend_subscription(
 
     if price > 0 and db_user.balance_kopeks < price:
         missing_kopeks = price - db_user.balance_kopeks
-        required_text = texts.format_price(price)
+        required_text = texts.format_price(price, round_kopeks=False)
         message_text = texts.t(
             'ADDON_INSUFFICIENT_FUNDS_MESSAGE',
             (
@@ -2095,22 +2303,44 @@ async def confirm_extend_subscription(
             'countries': list(subscription.connected_squads or []),
         }
 
-        await user_cart_service.save_user_cart(db_user.id, cart_data)
-
-        await callback.message.edit_text(
+        await _show_insufficient_checkout(
+            callback,
+            db_user,
+            db,
+            cart_data,
+            missing_kopeks,
             message_text,
-            reply_markup=get_insufficient_balance_keyboard(
-                db_user.language,
-                amount_kopeks=missing_kopeks,
-                has_saved_cart=True,  # Указываем, что есть сохраненная корзина
-            ),
-            parse_mode='HTML',
+            resume_callback=None,
+            state=state,
         )
         await callback.answer()
         return
 
     old_traffic_gb = subscription.traffic_limit_gb
     renewal_description = f'Продление подписки на {days} дней ({months_in_period} мес)'
+
+    # A bound cart is one-shot: a provider invoice for the same checkout paid
+    # after this manual renewal must only credit the balance, never extend twice.
+    # The binding was captured when the shortage screen was rendered (FSM plus
+    # a durable Redis offer record).  It is deliberately *not* looked up from
+    # "whatever cart is live now": after a webhook consumed the cart that lookup
+    # would return None and turn this stale callback into a second plain debit.
+    state_data = await state.get_data() if state else {}
+    expected_binding = {
+        'action': 'extend',
+        'subscription_id': subscription.id,
+        'tariff_id': None,
+        'period_days': days,
+    }
+    manual_token, checkout_busy = await _claim_screen_checkout(
+        callback, db_user.id, state_data, expected_binding, renewal=True
+    )
+    if checkout_busy:
+        await callback.answer(
+            '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата.',
+            show_alert=True,
+        )
+        return
 
     try:
         renewal_service = SubscriptionRenewalService()
@@ -2122,17 +2352,33 @@ async def confirm_extend_subscription(
             description=renewal_description,
             payment_method=PaymentMethod.BALANCE,
         )
-    except SubscriptionRenewalChargeError:
+    except SubscriptionRenewalChargeError as error:
+        # ``charged`` is set when the debit was committed and the refund could
+        # not be completed; releasing the claim then would allow a double debit.
+        if not getattr(error, 'charged', False):
+            await release_manual_checkout(db_user.id, manual_token)
+        else:
+            logger.critical(
+                'Продление списало средства, но не завершилось — claim оставлен',
+                user_id=db_user.id,
+                error=error,
+            )
         await callback.answer('⚠ Ошибка списания средств', show_alert=True)
         return
     except Exception as e:
+        # The service may have committed the debit before raising.  Releasing
+        # the claim here would let a late provider payment extend the same
+        # period a second time, so keep it claimed (provider sees DONE/busy).
         logger.error('⚠ КРИТИЧЕСКАЯ ОШИБКА ПРОДЛЕНИЯ', error=e)
         await callback.message.edit_text(
-            '⚠ Произошла ошибка при продлении подписки. Обратитесь в поддержку.',
+            '⚠ Произошла ошибка при продлении подписки. Проверьте статус подписки '
+            'в разделе «Моя подписка» и не оплачивайте заказ повторно.',
             reply_markup=get_back_keyboard(db_user.language),
         )
         await callback.answer()
         return
+
+    await finish_manual_checkout(db_user.id, manual_token)
 
     refreshed_end_date = result.subscription.end_date
     await db.refresh(db_user)
@@ -2141,7 +2387,7 @@ async def confirm_extend_subscription(
         '✅ Подписка успешно продлена!\n\n'
         f'⏰ Добавлено: {days} дней\n'
         f'Действует до: {format_local_datetime(refreshed_end_date, "%d.%m.%Y %H:%M")}\n\n'
-        f'💰 Списано: {texts.format_price(price)}'
+        f'💰 Списано: {texts.format_price(price, round_kopeks=False)}'
     )
 
     # Добавляем уведомление о сбросе трафика
@@ -2150,7 +2396,9 @@ async def confirm_extend_subscription(
         success_message += f'\n\n📊 Трафик сброшен до {fixed_limit} ГБ'
 
     if promo_offer_discount > 0:
-        success_message += f' (включая доп. скидку {offer_pct}%: -{texts.format_price(promo_offer_discount)})'
+        success_message += (
+            f' (включая доп. скидку {offer_pct}%: -{texts.format_price(promo_offer_discount, round_kopeks=False)})'
+        )
 
     await callback.message.edit_text(success_message, reply_markup=get_back_keyboard(db_user.language))
 
@@ -2165,7 +2413,70 @@ async def confirm_extend_subscription(
 
 
 async def select_period(callback: types.CallbackQuery, state: FSMContext, db_user: User, db: AsyncSession):
-    period_days = int(callback.data.split('_')[1])
+    try:
+        period_days = int(callback.data.split('_')[1])
+    except (AttributeError, IndexError, ValueError):
+        await callback.answer()
+        return
+
+    await _select_classic_period(callback, state, db_user, db, period_days)
+
+
+async def resume_stale_classic_period(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    db_user: User,
+    db: AsyncSession,
+):
+    """Explicit period choice on the read-only screen of an expired order.
+
+    The stale tap itself wrote neither the FSM nor the cart of another live
+    order.  Only this explicit choice starts a fresh classic checkout; from here
+    on that flow is the user's current one and may bind the FSM.
+    """
+    try:
+        period_days = int(callback.data.split('_', 2)[2])
+    except (AttributeError, IndexError, ValueError):
+        await callback.answer()
+        return
+
+    texts = get_texts(db_user.language)
+    if period_days not in settings.get_available_subscription_periods():
+        # Validate before touching the FSM: a forged/broken callback must not
+        # end another live order's prompt.
+        await callback.answer(texts.t('PERIOD_NOT_AVAILABLE', '❌ Этот период больше недоступен'), show_alert=True)
+        return
+
+    if not await _classic_days_are_available(db_user, db):
+        # The old screen predates tariffs mode (or a tariff-bound subscription).
+        # Follow the current routing read-only: no FSM write.  Answer once here;
+        # the reused screens may answer internally, so render through the quiet
+        # proxy (some early returns, e.g. a daily tarif with enough balance, do
+        # not answer at all).
+        await callback.answer()
+        await start_subscription_purchase(
+            _QuietCallback(callback),
+            state,
+            db_user,
+            db,
+            allow_new_message=False,
+            create_checkout=False,
+            bind_state=False,
+        )
+        return
+
+    await state.set_data(_initial_classic_purchase_data(db_user))
+    await state.set_state(SubscriptionStates.selecting_period)
+    await _select_classic_period(callback, state, db_user, db, period_days)
+
+
+async def _select_classic_period(
+    callback: types.CallbackQuery,
+    state: FSMContext,
+    db_user: User,
+    db: AsyncSession,
+    period_days: int,
+):
     texts = get_texts(db_user.language)
 
     # Валидация что период доступен
@@ -2394,6 +2705,127 @@ async def _refund_failed_purchase(
         return False
 
 
+async def _supports_missing_topup_amount(db, db_user, missing_kopeks: int) -> bool:
+    """Whether at least one visible provider accepts the exact shortage."""
+    from app.handlers.balance.main import _get_method_limits_map
+
+    method_ids = [
+        data[len('topup_') :]
+        for row in get_payment_methods_keyboard(0, db_user.language).inline_keyboard
+        for button in row
+        if (data := (button.callback_data or '')).startswith('topup_') and data != 'topup_support'
+    ]
+    try:
+        limits = await _get_method_limits_map(db, method_ids)
+    except Exception:
+        # The provider limits are a UI refinement, not the order guard.  If the
+        # config query is unavailable, keep the ordinary method screen instead
+        # of turning a top-up into an error.
+        logger.warning('Не удалось получить лимиты способов оплаты', exc_info=True)
+        return True
+    return bool(limits) and any(low <= missing_kopeks <= high for low, high in limits.values())
+
+
+async def _show_insufficient_checkout(
+    callback: types.CallbackQuery,
+    db_user: User,
+    db: AsyncSession,
+    cart_data: dict,
+    missing_kopeks: int,
+    message_text: str,
+    *,
+    resume_callback: str | None,
+    state: FSMContext | None = None,
+) -> None:
+    """Save the confirmed cart and open a bound top-up screen.
+
+    A Redis failure must not silently present an ordinary payment screen: that
+    payment would credit the balance without ever binding the purchase.
+    When the explicit-checkout switch is off, the order is deliberately not
+    bound and the user gets the ordinary deposit screen instead.
+    """
+    if not settings.is_subscription_auto_checkout_enabled():
+        # Ordinary deposit screen, but with the same amount/provider check as
+        # the bound path: a shortage below the only provider's minimum must
+        # open the quick-sum entry instead of a button that will be rejected.
+        from app.handlers.balance.main import _show_amount_select_screen
+
+        await clear_checkout_state(state, finish_input=True)
+        if not await _supports_missing_topup_amount(db, db_user, missing_kopeks):
+            shown = await _show_amount_select_screen(callback.message, db_user, db, None)
+            if shown and state is not None:
+                await state.set_state(BalanceStates.waiting_for_amount)
+                await state.update_data(
+                    awaiting_topup_amount=True,
+                    payment_method=None,
+                    checkout_token=None,
+                )
+            return
+        await callback.message.edit_text(
+            message_text,
+            reply_markup=get_insufficient_balance_keyboard(
+                db_user.language,
+                resume_callback=resume_callback,
+                amount_kopeks=missing_kopeks,
+            ),
+            parse_mode='HTML',
+        )
+        return
+
+    token = await save_checkout(db_user.id, cart_data, message_id=getattr(callback.message, 'message_id', None))
+    if not token:
+        await callback.message.edit_text(
+            '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
+            reply_markup=get_back_keyboard(db_user.language),
+            parse_mode='HTML',
+        )
+        return
+
+    # The screen itself becomes the durable owner of this order.  A later
+    # callback may arrive after the provider consumed the cart (and after the
+    # FSM was cleared); the stored binding still resolves the exact checkout,
+    # so it can never masquerade as a fresh plain balance purchase.
+    if state is not None:
+        await state.update_data(
+            checkout_id=token,
+            checkout_binding=checkout_screen_binding(cart_data, getattr(callback.message, 'message_id', None)),
+        )
+
+    from app.handlers.balance.main import _show_amount_select_screen
+
+    supports_missing = await _supports_missing_topup_amount(db, db_user, missing_kopeks)
+
+    if not supports_missing:
+        # Tiny shortage (e.g. 0.99 ₽) has no valid provider amount: show quick
+        # sums instead of a method list that would reject the amount.
+        shown = await _show_amount_select_screen(callback.message, db_user, db, token)
+        if shown and state is not None:
+            # The amount screen is also the manual-entry prompt: remember the
+            # token so a typed amount stays bound to this checkout instead of
+            # becoming a plain top-up.
+            await state.set_state(BalanceStates.waiting_for_amount)
+            await state.update_data(
+                awaiting_topup_amount=True,
+                payment_method=None,
+                checkout_token=token,
+            )
+        return
+
+    await callback.message.edit_text(
+        message_text,
+        reply_markup=bind_buttons(
+            get_insufficient_balance_keyboard(
+                db_user.language,
+                resume_callback=resume_callback,
+                amount_kopeks=missing_kopeks,
+                has_saved_cart=True,
+            ),
+            token,
+        ),
+        parse_mode='HTML',
+    )
+
+
 async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_user: User, db: AsyncSession):
     # Проверка ограничения на покупку/продление подписки
     if getattr(db_user, 'restriction_subscription', False):
@@ -2579,26 +3011,31 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
             missing=texts.format_price(missing_kopeks, round_kopeks=False),
         )
 
-        # Сохраняем данные корзины в Redis перед переходом к пополнению
+        # Сохраняем подтверждённые значения, а не сырой FSM: иначе после
+        # оплаты можно купить другой набор устройств/трафика/стран.
         cart_data = {
             **data,
             'saved_cart': True,
             'missing_amount': missing_kopeks,
-            'return_to_cart': True,
+            'return_to_cart': False,
             'user_id': db_user.id,
+            'period_days': period_days,
+            'devices': devices_selected,
+            'device_limit': devices_selected,
+            'final_traffic_gb': final_traffic_gb,
+            'traffic_gb': final_traffic_gb,
+            'countries': list(connected_squads),
+            'total_price': final_price,
         }
-
-        await user_cart_service.save_user_cart(db_user.id, cart_data)
-
-        await callback.message.edit_text(
+        await _show_insufficient_checkout(
+            callback,
+            db_user,
+            db,
+            cart_data,
+            missing_kopeks,
             message_text,
-            reply_markup=get_insufficient_balance_keyboard(
-                db_user.language,
-                resume_callback=resume_callback,
-                amount_kopeks=missing_kopeks,
-                has_saved_cart=True,  # Указываем, что есть сохраненная корзина
-            ),
-            parse_mode='HTML',
+            resume_callback=resume_callback,
+            state=state,
         )
         await callback.answer()
         return
@@ -2606,12 +3043,32 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
     purchase_completed = False
     balance_charged = False
     purchase_persisted = False
+    refund_ok = True
     saved_promo_percent = (
         int(getattr(db_user, 'promo_offer_discount_percent', 0) or 0) if promo_offer_discount_value > 0 else 0
     )
     saved_promo_source = getattr(db_user, 'promo_offer_discount_source', None) if saved_promo_percent else None
     saved_promo_expires = getattr(db_user, 'promo_offer_discount_expires_at', None) if saved_promo_percent else None
     promo_state = (saved_promo_percent, saved_promo_source, saved_promo_expires) if saved_promo_percent else None
+
+    # A bound checkout is one-shot across provider payments and manual
+    # confirmation.  The token comes from the order actually being confirmed
+    # (resumed cart/FSM binding), never from "whatever cart is live now".
+    expected_binding = {
+        'action': data.get('cart_mode') or 'purchase',
+        'subscription_id': data.get('subscription_id'),
+        'tariff_id': data.get('tariff_id'),
+        'period_days': period_days,
+    }
+    manual_token, checkout_busy = await _claim_screen_checkout(callback, db_user.id, data, expected_binding)
+    if checkout_busy:
+        await callback.message.edit_text(
+            '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата и не оплачивайте повторно.',
+            reply_markup=get_back_keyboard(db_user.language),
+            parse_mode='HTML',
+        )
+        await callback.answer()
+        return
 
     try:
         success = await subtract_user_balance(
@@ -2640,14 +3097,30 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                 missing=texts.format_price(missing_kopeks, round_kopeks=False),
             )
 
-            await callback.message.edit_text(
+            cart_data = {
+                **data,
+                'saved_cart': True,
+                'missing_amount': missing_kopeks,
+                'return_to_cart': False,
+                'user_id': db_user.id,
+                'period_days': period_days,
+                'devices': devices_selected,
+                'device_limit': devices_selected,
+                'final_traffic_gb': final_traffic_gb,
+                'traffic_gb': final_traffic_gb,
+                'countries': list(connected_squads),
+                'total_price': final_price,
+            }
+            await release_manual_checkout(db_user.id, manual_token)
+            await _show_insufficient_checkout(
+                callback,
+                db_user,
+                db,
+                cart_data,
+                missing_kopeks,
                 message_text,
-                reply_markup=get_insufficient_balance_keyboard(
-                    db_user.language,
-                    resume_callback=resume_callback,
-                    amount_kopeks=missing_kopeks,
-                ),
-                parse_mode='HTML',
+                resume_callback=resume_callback,
+                state=state,
             )
             await callback.answer()
             return
@@ -2692,13 +3165,14 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                     ),
                     reply_markup=get_back_keyboard(db_user.language),
                 )
-                await _refund_failed_purchase(
+                if await _refund_failed_purchase(
                     db,
                     db_user,
                     final_price,
                     'Возврат: покупка подписки отменена — не выбрана страна',
                     promo_state=promo_state,
-                )
+                ):
+                    await release_manual_checkout(db_user.id, manual_token)
                 await callback.answer()
                 return
 
@@ -2814,13 +3288,14 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                     ),
                     reply_markup=get_back_keyboard(db_user.language),
                 )
-                await _refund_failed_purchase(
+                if await _refund_failed_purchase(
                     db,
                     db_user,
                     final_price,
                     'Возврат: покупка подписки отменена — не выбрана страна',
                     promo_state=promo_state,
-                )
+                ):
+                    await release_manual_checkout(db_user.id, manual_token)
                 await callback.answer()
                 return
 
@@ -3103,12 +3578,13 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
         logger.error('Ошибка покупки подписки', error=e)
         # Деньги уже списаны, а подписка ещё не сохранена: без возврата платёж
         # потерялся бы. После сохранения подписки не возвращаем — она выдана.
+        refund_ok = True
         if balance_charged and not purchase_persisted:
             try:
                 await db.rollback()
             except Exception:
                 pass
-            await _refund_failed_purchase(
+            refund_ok = await _refund_failed_purchase(
                 db,
                 db_user,
                 final_price,
@@ -3118,8 +3594,15 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
             )
         await callback.message.edit_text(texts.ERROR, reply_markup=get_back_keyboard(purchase_user_language))
 
+    if purchase_completed or purchase_persisted:
+        # Consume the exact cart version this confirmation was based on.  A
+        # late provider payment for the same checkout will only be credited.
+        await finish_manual_checkout(purchase_user_id, manual_token)
+    elif refund_ok:
+        await release_manual_checkout(purchase_user_id, manual_token)
+
     if purchase_completed:
-        await clear_subscription_checkout_draft(db_user.id)
+        await clear_subscription_checkout_draft(purchase_user_id)
 
     await state.clear()
     await callback.answer()
@@ -4500,6 +4983,8 @@ def register_handlers(dp: Dispatcher):
 
     dp.callback_query.register(select_period, F.data.startswith('period_'), SubscriptionStates.selecting_period)
 
+    dp.callback_query.register(resume_stale_classic_period, F.data.startswith(STALE_PERIOD_CALLBACK_PREFIX))
+
     dp.callback_query.register(select_traffic, F.data.startswith('traffic_'), SubscriptionStates.selecting_traffic)
 
     dp.callback_query.register(
@@ -4686,6 +5171,7 @@ async def handle_simple_subscription_purchase(
             device_limit=extend_device_limit,
             traffic_limit_gb=settings.SIMPLE_SUBSCRIPTION_TRAFFIC_GB,
             squad_uuid=settings.SIMPLE_SUBSCRIPTION_SQUAD_UUID,
+            state=state,
         )
         return
 
@@ -4739,8 +5225,8 @@ async def handle_simple_subscription_purchase(
                 f'📊 Трафик: {traffic_text}',
                 f'🌍 Сервер: {"Любой доступный" if not subscription_params["squad_uuid"] else "Выбранный"}',
                 '',
-                f'💰 Стоимость: {settings.format_price(price_kopeks)}',
-                f'💳 Ваш баланс: {settings.format_price(user_balance_kopeks)}',
+                f'💰 Стоимость: {settings.format_price(price_kopeks, round_kopeks=False)}',
+                f'💳 Ваш баланс: {settings.format_price(user_balance_kopeks, round_kopeks=False)}',
                 '',
                 'Вы можете оплатить подписку с баланса или выбрать другой способ оплаты.',
             ]
@@ -4779,8 +5265,8 @@ async def handle_simple_subscription_purchase(
                 f'📊 Трафик: {traffic_text}',
                 f'🌍 Сервер: {"Любой доступный" if not subscription_params["squad_uuid"] else "Выбранный"}',
                 '',
-                f'💰 Стоимость: {settings.format_price(price_kopeks)}',
-                f'💳 Ваш баланс: {settings.format_price(user_balance_kopeks)}',
+                f'💰 Стоимость: {settings.format_price(price_kopeks, round_kopeks=False)}',
+                f'💳 Ваш баланс: {settings.format_price(user_balance_kopeks, round_kopeks=False)}',
                 '',
                 'Выберите способ оплаты:',
             ]
@@ -4830,6 +5316,7 @@ async def _extend_existing_subscription(
     device_limit: int,
     traffic_limit_gb: int,
     squad_uuid: str,
+    state: FSMContext | None = None,
 ):
     """Продлевает существующую подписку."""
     from app.database.crud.transaction import create_transaction
@@ -4897,7 +5384,6 @@ async def _extend_existing_subscription(
         )
 
         # Подготовим данные для сохранения в корзину
-        from app.services.user_cart_service import user_cart_service
 
         cart_data = {
             'cart_mode': 'extend',
@@ -4918,19 +5404,39 @@ async def _extend_existing_subscription(
             'consume_promo_offer': consume_promo,
         }
 
-        await user_cart_service.save_user_cart(db_user.id, cart_data)
-
-        await callback.message.edit_text(
+        await _show_insufficient_checkout(
+            callback,
+            db_user,
+            db,
+            cart_data,
+            missing_kopeks,
             message_text,
-            reply_markup=get_insufficient_balance_keyboard(
-                db_user.language, amount_kopeks=missing_kopeks, has_saved_cart=True
-            ),
-            parse_mode='HTML',
+            resume_callback=None,
+            state=state,
         )
         await callback.answer()
         return
 
-    # Списываем средства
+    # A bound checkout is one-shot: the token was captured when the shortage
+    # screen was rendered.  Resolve it from that binding (FSM/Redis), not from
+    # "the live cart", so a provider payment that already deleted the cart
+    # cannot turn this stale callback into a second plain renewal.
+    state_data = await state.get_data() if state else {}
+    expected_binding = {
+        'action': 'extend',
+        'subscription_id': current_subscription.id,
+        'tariff_id': None,
+        'period_days': period_days,
+    }
+    manual_token, checkout_busy = await _claim_screen_checkout(
+        callback, db_user.id, state_data, expected_binding, renewal=True
+    )
+    if checkout_busy:
+        await callback.answer(
+            '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата.',
+            show_alert=True,
+        )
+        return
     success = await subtract_user_balance(
         db,
         db_user,
@@ -4941,6 +5447,7 @@ async def _extend_existing_subscription(
     )
 
     if not success:
+        await release_manual_checkout(db_user.id, manual_token)
         await callback.answer('⚠ Ошибка списания средств', show_alert=True)
         return
 
@@ -5020,7 +5527,7 @@ async def _extend_existing_subscription(
             await db.rollback()
         except Exception:
             pass
-        await _refund_failed_purchase(
+        refunded = await _refund_failed_purchase(
             db,
             db_user,
             price_kopeks,
@@ -5028,8 +5535,14 @@ async def _extend_existing_subscription(
             promo_state=promo_state,
             user_id=purchase_user_id,
         )
+        # Release the claim only when the debit was actually undone.  If the
+        # refund failed, keep it so a late provider payment cannot charge the
+        # same period twice.
+        if refunded:
+            await release_manual_checkout(purchase_user_id, manual_token)
         await callback.answer('⚠ Ошибка продления подписки', show_alert=True)
         return
+    await finish_manual_checkout(db_user.id, manual_token)
     await db.refresh(current_subscription)
     await db.refresh(db_user)
 
@@ -5106,7 +5619,7 @@ async def _extend_existing_subscription(
         '✅ Подписка успешно продлена!\n\n'
         f'⏰ Добавлено: {period_days} дней\n'
         f'Действует до: {format_local_datetime(new_end_date, "%d.%m.%Y %H:%M")}\n\n'
-        f'💰 Списано: {texts.format_price(price_kopeks)}'
+        f'💰 Списано: {texts.format_price(price_kopeks, round_kopeks=False)}'
     )
 
     # Если это была триальная подписка, добавляем информацию о преобразовании

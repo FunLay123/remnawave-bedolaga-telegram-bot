@@ -159,42 +159,45 @@ async def _prepare_subscription_summary(
 
     details_lines = []
 
+    def exact_price(value: int) -> str:
+        return texts.format_price(value, round_kopeks=False)
+
     # Добавляем строку базового периода только если цена не равна 0
     if base_discount_total > 0 and base_price > 0:
         base_line = (
-            f'- Базовый период: <s>{texts.format_price(base_price_original)}</s> '
-            f'{texts.format_price(base_price)}'
+            f'- Базовый период: <s>{exact_price(base_price_original)}</s> '
+            f'{exact_price(base_price)}'
             f' (скидка {period_discount_percent}%:'
-            f' -{texts.format_price(base_discount_total)})'
+            f' -{exact_price(base_discount_total)})'
         )
         details_lines.append(base_line)
     elif base_price_original > 0:
-        base_line = f'- Базовый период: {texts.format_price(base_price_original)}'
+        base_line = f'- Базовый период: {exact_price(base_price_original)}'
         details_lines.append(base_line)
 
     if total_traffic_price > 0:
         traffic_line = (
-            f'- Трафик: {texts.format_price(traffic_price_per_month)}/мес × {months_in_period}'
-            f' = {texts.format_price(total_traffic_price)}'
+            f'- Трафик: {exact_price(traffic_price_per_month)}/мес × {months_in_period}'
+            f' = {exact_price(total_traffic_price)}'
         )
         if traffic_discount_total > 0:
-            traffic_line += f' (скидка {traffic_discount_percent}%: -{texts.format_price(traffic_discount_total)})'
+            traffic_line += f' (скидка {traffic_discount_percent}%: -{exact_price(traffic_discount_total)})'
         details_lines.append(traffic_line)
     if total_servers_price > 0:
         servers_line = (
-            f'- Серверы: {texts.format_price(servers_price_per_month)}/мес × {months_in_period}'
-            f' = {texts.format_price(total_servers_price)}'
+            f'- Серверы: {exact_price(servers_price_per_month)}/мес × {months_in_period}'
+            f' = {exact_price(total_servers_price)}'
         )
         if servers_discount_total > 0:
-            servers_line += f' (скидка {servers_discount_percent}%: -{texts.format_price(servers_discount_total)})'
+            servers_line += f' (скидка {servers_discount_percent}%: -{exact_price(servers_discount_total)})'
         details_lines.append(servers_line)
     if devices_selection_enabled and total_devices_price > 0:
         devices_line = (
-            f'- Доп. устройства: {texts.format_price(devices_price_per_month)}/мес × {months_in_period}'
-            f' = {texts.format_price(total_devices_price)}'
+            f'- Доп. устройства: {exact_price(devices_price_per_month)}/мес × {months_in_period}'
+            f' = {exact_price(total_devices_price)}'
         )
         if devices_discount_total > 0:
-            devices_line += f' (скидка {devices_discount_percent}%: -{texts.format_price(devices_discount_total)})'
+            devices_line += f' (скидка {devices_discount_percent}%: -{exact_price(devices_discount_total)})'
         details_lines.append(devices_line)
 
     if promo_offer_discount > 0:
@@ -203,7 +206,7 @@ async def _prepare_subscription_summary(
                 'SUBSCRIPTION_SUMMARY_PROMO_DISCOUNT',
                 '- Промо-предложение: -{amount} ({percent}% дополнительно)',
             ).format(
-                amount=texts.format_price(promo_offer_discount),
+                amount=exact_price(promo_offer_discount),
                 percent=offer_pct,
             )
         )
@@ -227,7 +230,7 @@ async def _prepare_subscription_summary(
             '💰 <b>Детализация стоимости:</b>',
             details_text,
             '',
-            f'💎 <b>Общая стоимость:</b> {texts.format_price(total_price)}',
+            f'💎 <b>Общая стоимость:</b> {texts.format_price(total_price, round_kopeks=False)}',
             '',
             'Подтверждаете покупку?',
         ]

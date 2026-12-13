@@ -66,6 +66,17 @@ from app.utils.timezone import format_local_datetime
 logger = structlog.get_logger(__name__)
 
 
+def _set_receipt(receipt: dict | None, *, renewed: bool, days: int, end_date, charged: int) -> None:
+    """Record what was actually charged so the invoice can report one result."""
+    if receipt is not None:
+        receipt.update(renewed=renewed, days=days, end_date=end_date, charged=charged)
+
+
+def _agreed_price(cart_data: dict) -> int:
+    """Price the user approved on the checkout screen (0 when not recorded)."""
+    return _safe_int(cart_data.get('total_price') or cart_data.get('price_kopeks'))
+
+
 def _notification_nav_keyboard(texts) -> InlineKeyboardMarkup:
     """Навигационные кнопки уведомлений автопокупки — с иконками меню."""
     return InlineKeyboardMarkup(
@@ -243,7 +254,7 @@ def _safe_int(value: object | None, default: int = 0) -> int:
         return default
 
 
-async def _delete_cart_for_subscription(user_id: int, cart_data: dict) -> None:
+async def _delete_cart_for_subscription(user_id: int, cart_data: dict) -> bool:
     """Delete the correct cart key(s) for a processed cart entry.
 
     When ``subscription_id`` is present:
@@ -254,18 +265,70 @@ async def _delete_cart_for_subscription(user_id: int, cart_data: dict) -> None:
     When ``subscription_id`` is absent:
       - deletes the global key via ``delete_user_cart`` (which also cascades
         to any associated per-subscription key).
+
+    Returns whether the relevant key(s) were confirmed removed.
     """
+    token = cart_data.get('checkout_id')
+    if isinstance(token, str) and token:
+        # Only the exact paid cart version may be removed: a newer selection
+        # saved while this payment was in flight must survive.
+        return bool(await user_cart_service.delete_cart_version(user_id, token))
+
     sub_id = _safe_int(cart_data.get('subscription_id'))
     if sub_id:
-        await user_cart_service.delete_subscription_cart(user_id, sub_id)
+        sub_removed = bool(await user_cart_service.delete_subscription_cart(user_id, sub_id))
         # Clean up the global key only when it still holds THIS subscription's data.
         # We read the global cart to compare, avoiding deletion of a newer cart
         # that belongs to a different subscription.
+        global_removed = False
         global_cart = await user_cart_service.get_user_cart(user_id)
         if global_cart and _safe_int(global_cart.get('subscription_id')) == sub_id:
-            await user_cart_service.delete_global_cart_only(user_id)
-    else:
-        await user_cart_service.delete_user_cart(user_id)
+            global_removed = bool(await user_cart_service.delete_global_cart_only(user_id))
+        return sub_removed or global_removed
+
+    return bool(await user_cart_service.delete_user_cart(user_id))
+
+
+async def _quarantine_cart_after_failed_refund(
+    user_id: int,
+    cart_data: dict,
+    *,
+    reason: str,
+    format_user_id: str,
+) -> None:
+    """Block a retried automatic debit when the refund could not be confirmed.
+
+    Returning ``False`` alone leaves the cart in Redis, so the next top-up would
+    try the same purchase again while the user may still be charged.  Consume
+    the exact processed cart instead and leave an explicit unknown-refund
+    record in the logs.
+    """
+    try:
+        cart_removed = await _delete_cart_for_subscription(user_id, cart_data)
+        await clear_subscription_checkout_draft(user_id)
+        if not cart_removed:
+            logger.critical(
+                'CRITICAL: Автопокупка: возврат не подтверждён, удаление корзины вернуло False — защита от повторного списания не подтверждена',
+                format_user_id=format_user_id,
+                refund_reason=reason,
+                refund_status='unknown',
+                cart_removed=False,
+            )
+            return
+        logger.warning(
+            'Автопокупка: возврат не подтверждён — корзина удалена, повторное списание заблокировано',
+            format_user_id=format_user_id,
+            refund_reason=reason,
+            refund_status='unknown',
+        )
+    except Exception as cleanup_error:
+        logger.critical(
+            'CRITICAL: Автопокупка: возврат не подтверждён, корзину удалить не удалось — возможно повторное списание',
+            format_user_id=format_user_id,
+            refund_reason=reason,
+            refund_status='unknown',
+            cleanup_error=cleanup_error,
+        )
 
 
 async def _prepare_auto_extend_context(
@@ -410,13 +473,48 @@ async def _prepare_auto_extend_context(
 
     user = await lock_user_for_pricing(db, user.id)
 
+    target_tariff = None
+    if tariff_id and _safe_int(subscription.tariff_id) != tariff_id:
+        # A bound renewal checkout belongs to the tariff it was created for.
+        # After the user has already switched tariffs, paying the old checkout
+        # must not silently switch the subscription back.
+        if cart_data.get('checkout_id') and cart_data.get('cart_mode') == 'extend':
+            logger.warning(
+                '🔁 Автопокупка: привязанное продление устарело после смены тарифа — пропускаем',
+                saved_tariff_id=tariff_id,
+                subscription_tariff_id=_safe_int(subscription.tariff_id),
+                format_user_id=_format_user_id(user),
+            )
+            return None
+        # A cart may explicitly switch tariffs.  Pricing must use the TARGET
+        # tariff, not the subscription's current one, otherwise the old price
+        # would be applied to the new tariff.
+        from app.database.crud.tariff import get_tariff_by_id as _target_tariff
+
+        target_tariff = await _target_tariff(db, tariff_id)
+        if target_tariff is None or not target_tariff.is_active:
+            logger.warning(
+                '🔁 Автопокупка: целевой тариф для смены недоступен — пропускаем',
+                tariff_id=tariff_id,
+                format_user_id=_format_user_id(user),
+            )
+            return None
+
     try:
-        pricing = await _pricing_engine.calculate_renewal_price(
-            db,
-            subscription,
-            period_days,
-            user=user,
-        )
+        if target_tariff is not None:
+            pricing = await _pricing_engine.calculate_tariff_purchase_price(
+                target_tariff,
+                period_days,
+                device_limit=target_tariff.device_limit,
+                user=user,
+            )
+        else:
+            pricing = await _pricing_engine.calculate_renewal_price(
+                db,
+                subscription,
+                period_days,
+                user=user,
+            )
         price_kopeks = pricing.final_total
     except Exception as e:
         logger.error(
@@ -547,6 +645,8 @@ async def _auto_extend_subscription(
     cart_data: dict,
     *,
     bot: Bot | None = None,
+    receipt: dict | None = None,
+    notify_user: bool = True,
 ) -> bool:
     # Lazy import to avoid circular dependency
     from app.cabinet.routes.websocket import notify_user_subscription_renewed
@@ -563,6 +663,17 @@ async def _auto_extend_subscription(
         return False
 
     if prepared is None:
+        return False
+
+    agreed_price = _agreed_price(cart_data)
+    if agreed_price > 0 and prepared.price_kopeks > agreed_price:
+        # The checkout screen showed a lower price; never charge more silently.
+        logger.warning(
+            '🔁 Автопокупка: цена продления выросла с момента оформления — пропускаем',
+            format_user_id=_format_user_id(user),
+            agreed_price=agreed_price,
+            price_kopeks=prepared.price_kopeks,
+        )
         return False
 
     if prepared.price_kopeks > 0 and user.balance_kopeks < prepared.price_kopeks:
@@ -587,6 +698,65 @@ async def _auto_extend_subscription(
     # и обращение к user.id в async-сессии падает с MissingGreenlet.
     user_id = user.id
     format_user_id = _format_user_id(user)
+
+    async def _compensate_refund(reason: str) -> bool:
+        """Refund a committed debit using a freshly loaded user row.
+
+        Returns ``False`` when the refund is unconfirmed (``add_user_balance``
+        returned ``False`` or the commit failed).  Callers must then block a
+        retried debit instead of pretending the money was returned.
+        """
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                'Автопокупка: rollback не удался перед возвратом средств',
+                format_user_id=format_user_id,
+            )
+        try:
+            from app.database.crud.user import add_user_balance
+
+            refund_user = await db.get(User, user_id)
+            if refund_user is None:
+                raise RuntimeError(f'user {user_id} not found for refund')
+            refunded = await add_user_balance(
+                db,
+                refund_user,
+                prepared.price_kopeks,
+                reason,
+                create_transaction=True,
+                transaction_type=TransactionType.REFUND,
+                commit=False,
+            )
+            if not refunded:
+                raise RuntimeError('add_user_balance returned False')
+            if prepared.consume_promo_offer and saved_promo_percent > 0:
+                refund_user.promo_offer_discount_percent = saved_promo_percent
+                refund_user.promo_offer_discount_source = saved_promo_source
+                refund_user.promo_offer_discount_expires_at = saved_promo_expires
+            await db.commit()
+            logger.info(
+                '💰 Автопокупка: возврат средств после ошибки продления',
+                format_user_id=format_user_id,
+                refund_kopeks=prepared.price_kopeks,
+            )
+            return True
+        except Exception as refund_error:
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception(
+                    'Автопокупка: rollback не удался после неудачного возврата средств',
+                    format_user_id=format_user_id,
+                )
+            logger.critical(
+                'CRITICAL: Автопокупка: не удалось вернуть средства после ошибки продления',
+                format_user_id=format_user_id,
+                price_kopeks=prepared.price_kopeks,
+                refund_error=refund_error,
+                refund_status='unknown',
+            )
+            return False
 
     try:
         deducted = await subtract_user_balance(
@@ -613,26 +783,94 @@ async def _auto_extend_subscription(
         )
         return False
 
-    subscription = prepared.subscription
-    old_end_date = subscription.end_date
-    was_trial = subscription.is_trial  # Запоминаем, была ли подписка триальной
-    old_tariff_id = subscription.tariff_id  # Запоминаем старый тариф для определения смены
+    if receipt is not None:
+        receipt['debited'] = True
 
-    _apply_extension_updates(prepared)
-
-    # Определяем, произошла ли смена тарифа
-    is_tariff_change = prepared.tariff_id is not None and old_tariff_id != prepared.tariff_id
-
-    # Триал→платная: применяем лимит трафика платного тарифа (см. репорт #654380).
-    conversion_traffic_limit_gb = await _resolve_extend_traffic_limit_gb(
-        db, prepared, subscription, was_trial=was_trial
-    )
-
-    # Применяем лимит трафика при смене тарифа ИЛИ при конвертации триала.
-    apply_traffic_limit = is_tariff_change or was_trial
+    # Everything between the committed debit and the extension commit must be
+    # compensated on *any* failure.  Previously the row lock, tariff re-read and
+    # traffic resolution sat outside the compensation try: a DB error there
+    # left the user charged with no renewal and no refund.
+    from app.database.crud.subscription import get_subscription_by_id_for_user_locked
 
     try:
-        # При смене тарифа передаём traffic_limit_gb для сброса трафика в БД
+        # Re-read and LOCK the subscription row now, after the committed debit
+        # and immediately before applying the extension.  The previous plain
+        # SELECT could race a concurrent tariff switch; FOR UPDATE +
+        # populate_existing makes the revalidation and the UPDATE that follows
+        # observe one row, and the lock is held until the transaction commits.
+        locked_subscription = await get_subscription_by_id_for_user_locked(db, prepared.subscription.id, user_id)
+        if locked_subscription is None:
+            logger.warning(
+                '🔁 Автопокупка: подписка из корзины исчезла до применения — возвращаем средства',
+                subscription_id=prepared.subscription.id,
+                format_user_id=format_user_id,
+            )
+            if not await _compensate_refund('Возврат: подписка исчезла до продления'):
+                await _quarantine_cart_after_failed_refund(
+                    user_id,
+                    cart_data,
+                    reason='Возврат: подписка исчезла до продления',
+                    format_user_id=format_user_id,
+                )
+            return False
+        if prepared.tariff_id:
+            from app.database.crud.tariff import get_tariff_by_id as _recheck_tariff
+
+            _tariff_now = await _recheck_tariff(db, prepared.tariff_id)
+            if _tariff_now is None or not _tariff_now.is_active:
+                if not await _compensate_refund('Возврат: тариф недоступен до продления'):
+                    await _quarantine_cart_after_failed_refund(
+                        user_id,
+                        cart_data,
+                        reason='Возврат: тариф недоступен до продления',
+                        format_user_id=format_user_id,
+                    )
+                return False
+            if (
+                cart_data.get('checkout_id')
+                and cart_data.get('cart_mode') == 'extend'
+                and _safe_int(locked_subscription.tariff_id) != prepared.tariff_id
+            ):
+                # Tariff changed after this renewal checkout was created; do not
+                # switch the subscription back by replaying a stale order.
+                logger.warning(
+                    '🔁 Автопокупка: подписка сменила тариф до применения — привязанное продление отклонено',
+                    subscription_id=locked_subscription.id,
+                    prepared_tariff_id=prepared.tariff_id,
+                    current_tariff_id=_safe_int(locked_subscription.tariff_id),
+                    format_user_id=format_user_id,
+                )
+                if not await _compensate_refund('Возврат: тариф подписки изменился до продления'):
+                    await _quarantine_cart_after_failed_refund(
+                        user_id,
+                        cart_data,
+                        reason='Возврат: тариф подписки изменился до продления',
+                        format_user_id=format_user_id,
+                    )
+                return False
+        prepared.subscription = locked_subscription
+
+        subscription = prepared.subscription
+        old_end_date = subscription.end_date
+        was_trial = subscription.is_trial  # Запоминаем, была ли подписка триальной
+        old_tariff_id = subscription.tariff_id  # Запоминаем старый тариф для определения смены
+
+        _apply_extension_updates(prepared)
+
+        # Определяем, произошла ли смена тарифа
+        is_tariff_change = prepared.tariff_id is not None and old_tariff_id != prepared.tariff_id
+
+        # Триал→платная: применяем лимит трафика платного тарифа (см. репорт #654380).
+        conversion_traffic_limit_gb = await _resolve_extend_traffic_limit_gb(
+            db, prepared, subscription, was_trial=was_trial
+        )
+
+        # Применяем лимит трафика при смене тарифа ИЛИ при конвертации триала.
+        apply_traffic_limit = is_tariff_change or was_trial
+
+        # Explicit commit (no post-commit refresh inside extend_subscription):
+        # a refresh failure after the commit must not look like a failed
+        # renewal and trigger a refund for a subscription that was extended.
         updated_subscription = await extend_subscription(
             db,
             subscription,
@@ -641,58 +879,25 @@ async def _auto_extend_subscription(
             convert_trial=True,
             traffic_limit_gb=conversion_traffic_limit_gb if apply_traffic_limit else None,
             device_limit=prepared.device_limit if is_tariff_change else None,
+            commit=False,
         )
+        await db.commit()
     except Exception as error:  # pragma: no cover - defensive logging
         logger.error(
-            '❌ Автопокупка: не удалось продлить подписку пользователя',
+            '❌ Автопокупка: ошибка после списания до коммита продления пользователя',
             format_user_id=format_user_id,
             error=error,
             exc_info=True,
         )
-        await db.rollback()
-        # Compensating refund: balance was already committed by subtract_user_balance.
-        # Пользователя перечитываем по id: после rollback прежний ORM-объект
-        # протух, и компенсация молча падала бы с MissingGreenlet.
-        try:
-            from app.database.crud.user import add_user_balance
-
-            refund_user = await db.get(User, user_id)
-            if refund_user is None:
-                raise RuntimeError(f'user {user_id} not found for refund')
-
-            await add_user_balance(
-                db,
-                refund_user,
-                prepared.price_kopeks,
-                'Возврат: ошибка автопродления подписки',
-                create_transaction=True,
-                transaction_type=TransactionType.REFUND,
-                commit=False,
-            )
-
-            # Restore consumed promo offer fields (in the same refund commit).
-            if prepared.consume_promo_offer and saved_promo_percent > 0:
-                refund_user.promo_offer_discount_percent = saved_promo_percent
-                refund_user.promo_offer_discount_source = saved_promo_source
-                refund_user.promo_offer_discount_expires_at = saved_promo_expires
-                logger.info(
-                    '💰 Автопокупка: восстановлен промо-оффер после ошибки продления',
-                    format_user_id=format_user_id,
-                    restored_percent=saved_promo_percent,
-                )
-
-            await db.commit()
-            logger.info(
-                '💰 Автопокупка: возврат средств после ошибки продления',
+        # The extension might have raised *after* its commit in a caller that
+        # does not control the commit.  Ours commits explicitly above, so any
+        # exception here means the renewal was not committed.
+        if not await _compensate_refund('Возврат: ошибка автопродления подписки'):
+            await _quarantine_cart_after_failed_refund(
+                user_id,
+                cart_data,
+                reason='Возврат: ошибка автопродления подписки',
                 format_user_id=format_user_id,
-                refund_kopeks=prepared.price_kopeks,
-            )
-        except Exception as refund_error:
-            logger.critical(
-                'CRITICAL: Автопокупка: не удалось вернуть средства после ошибки продления',
-                format_user_id=format_user_id,
-                price_kopeks=prepared.price_kopeks,
-                refund_error=refund_error,
             )
         return False
 
@@ -742,8 +947,17 @@ async def _auto_extend_subscription(
                 action='update',
             )
 
-    await _delete_cart_for_subscription(user.id, cart_data)
-    await clear_subscription_checkout_draft(user.id)
+    # Post-commit cleanup is best effort: the renewal is already durable, so a
+    # Redis/FSM error here must not be reported as a failed purchase.
+    try:
+        await _delete_cart_for_subscription(user.id, cart_data)
+        await clear_subscription_checkout_draft(user.id)
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка: не удалось очистить корзину после продления',
+            format_user_id=format_user_id,
+            error=error,
+        )
 
     texts = get_texts(getattr(user, 'language', 'ru'))
     period_label = format_period_description(
@@ -752,6 +966,14 @@ async def _auto_extend_subscription(
     )
     new_end_date = updated_subscription.end_date
     end_date_label = format_local_datetime(new_end_date, '%d.%m.%Y %H:%M')
+    # Trial conversion is the first paid activation, not a renewal.
+    _set_receipt(
+        receipt,
+        renewed=not was_trial,
+        days=prepared.period_days,
+        end_date=new_end_date,
+        charged=prepared.price_kopeks,
+    )
 
     # Уведомление администраторам (не зависит от наличия bot)
     try:
@@ -777,7 +999,7 @@ async def _auto_extend_subscription(
         )
 
     # Send user notification only for Telegram users
-    if bot and user.telegram_id and settings.is_notifications_enabled():
+    if notify_user and bot and user.telegram_id and settings.is_notifications_enabled():
         try:
             auto_message = texts.t(
                 'AUTO_PURCHASE_SUBSCRIPTION_EXTENDED',
@@ -847,6 +1069,8 @@ async def _auto_purchase_tariff(
     cart_data: dict,
     *,
     bot: Bot | None = None,
+    receipt: dict | None = None,
+    notify_user: bool = True,
 ) -> bool:
     """Автоматическая покупка периодного тарифа из сохранённой корзины."""
     # Lazy imports to avoid circular dependency
@@ -924,6 +1148,13 @@ async def _auto_purchase_tariff(
                 (s for s in active_subs if s.id == int(_cart_sub_id)),
                 None,
             )
+            if existing_subscription is None:
+                logger.warning(
+                    '🔁 Автопокупка тарифа: подписка из корзины исчезла — новую не создаём',
+                    subscription_id=_cart_sub_id,
+                    format_user_id=_format_user_id(user),
+                )
+                return False
         else:
             existing_subscription = next(
                 (s for s in active_subs if s.tariff_id == tariff_id),
@@ -931,6 +1162,22 @@ async def _auto_purchase_tariff(
             )
     else:
         existing_subscription = await get_subscription_by_user_id(db, user.id)
+        _cart_sub_id = cart_data.get('subscription_id')
+        if _cart_sub_id and existing_subscription is None:
+            logger.warning(
+                '🔁 Автопокупка: подписка из корзины не найдена — новую не создаём',
+                saved_subscription_id=_cart_sub_id,
+                format_user_id=_format_user_id(user),
+            )
+            return False
+        if existing_subscription is not None and _cart_sub_id and _safe_int(_cart_sub_id) != existing_subscription.id:
+            logger.warning(
+                '🔁 Автопокупка тарифа: сохранённая подписка не совпадает с текущей — пропускаем',
+                saved_subscription_id=_cart_sub_id,
+                subscription_id=existing_subscription.id,
+                format_user_id=_format_user_id(user),
+            )
+            return False
 
     user = await lock_user_for_pricing(db, user.id)
 
@@ -948,6 +1195,16 @@ async def _auto_purchase_tariff(
     final_price = result.final_total
     consume_promo = result.promo_offer_discount > 0
 
+    agreed_price = _agreed_price(cart_data)
+    if agreed_price > 0 and final_price > agreed_price:
+        logger.warning(
+            '🔁 Автопокупка тарифа: цена выросла с момента оформления — пропускаем',
+            format_user_id=_format_user_id(user),
+            agreed_price=agreed_price,
+            final_price=final_price,
+        )
+        return False
+
     if final_price > 0 and user.balance_kopeks < final_price:
         logger.info(
             '🔁 Автопокупка тарифа: у пользователя недостаточно средств (<)',
@@ -961,6 +1218,54 @@ async def _auto_purchase_tariff(
     saved_promo_percent = int(getattr(user, 'promo_offer_discount_percent', 0) or 0) if consume_promo else 0
     saved_promo_source = getattr(user, 'promo_offer_discount_source', None) if consume_promo else None
     saved_promo_expires = getattr(user, 'promo_offer_discount_expires_at', None) if consume_promo else None
+    # Capture before the debit/rollback: the compensation re-reads the user by id.
+    user_id = user.id
+    format_user_id_for_refund = _format_user_id(user)
+
+    # Re-validate the target right before the debit: the cart may have become
+    # stale while the user row was locked, and a vanished subscription must not
+    # turn into a new one.
+    from app.database.crud.tariff import get_tariff_by_id as _recheck_tariff
+
+    tariff_now = await _recheck_tariff(db, tariff.id)
+    if tariff_now is None or not tariff_now.is_active:
+        return False
+    tariff = tariff_now
+    if existing_subscription is not None:
+        if settings.is_multi_tariff_enabled():
+            from app.database.crud.subscription import get_subscription_by_id_for_user
+
+            fresh_sub = await get_subscription_by_id_for_user(db, existing_subscription.id, user.id)
+        else:
+            fresh_sub = await get_subscription_by_user_id(db, user.id)
+            if fresh_sub is not None and fresh_sub.id != existing_subscription.id:
+                fresh_sub = None
+        if fresh_sub is None:
+            logger.warning(
+                '🔁 Автопокупка тарифа: подписка исчезла до списания — пропускаем',
+                subscription_id=existing_subscription.id,
+                format_user_id=_format_user_id(user),
+            )
+            return False
+        existing_subscription = fresh_sub
+
+    # Resolve squads BEFORE the debit.  Previously this ran after
+    # ``subtract_user_balance`` had committed and outside the compensating
+    # try/except: a server-list failure left the user charged with no
+    # subscription.
+    squads = tariff.allowed_squads or []
+    if not squads:
+        try:
+            all_servers, _ = await get_all_server_squads(db, available_only=True)
+        except Exception as error:
+            logger.error(
+                '❌ Автопокупка тарифа: не удалось получить список серверов — не списываем',
+                format_user_id=_format_user_id(user),
+                tariff_id=tariff.id,
+                error=error,
+            )
+            return False
+        squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
 
     # Списываем баланс
     try:
@@ -987,11 +1292,8 @@ async def _auto_purchase_tariff(
         )
         return False
 
-    # Получаем список серверов из тарифа
-    squads = tariff.allowed_squads or []
-    if not squads:
-        all_servers, _ = await get_all_server_squads(db, available_only=True)
-        squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
+    if receipt is not None:
+        receipt['debited'] = True
 
     try:
         if existing_subscription:
@@ -1001,6 +1303,9 @@ async def _auto_purchase_tariff(
                 effective_device_limit = max(tariff.device_limit or 0, existing_subscription.device_limit or 0)
             else:
                 effective_device_limit = tariff.device_limit
+            # Snapshot BEFORE extend_subscription: it may reset is_trial, and a
+            # late read would report a renewal instead of a trial activation.
+            was_trial_conversion = bool(existing_subscription.is_trial)
             subscription = await extend_subscription(
                 db,
                 existing_subscription,
@@ -1009,61 +1314,97 @@ async def _auto_purchase_tariff(
                 traffic_limit_gb=tariff.traffic_limit_gb,
                 device_limit=effective_device_limit,
                 connected_squads=squads,
+                commit=False,
             )
-            was_trial_conversion = existing_subscription.is_trial
             if was_trial_conversion:
                 subscription.is_trial = False
                 subscription.status = 'active'
-                await db.commit()
         else:
             # Создаём новую подписку
             subscription = await create_paid_subscription(
                 db=db,
-                user_id=user.id,
+                user_id=user_id,
                 duration_days=period_days,
                 traffic_limit_gb=tariff.traffic_limit_gb,
                 device_limit=tariff.device_limit,
                 connected_squads=squads,
                 tariff_id=tariff.id,
+                commit=False,
             )
             was_trial_conversion = False
+        # One commit for the renewal/creation.  There is deliberately no
+        # post-commit work inside this try: a committed extension must never be
+        # compensated as if nothing was saved.
+        await db.commit()
     except Exception as error:
         logger.error(
             '❌ Автопокупка тарифа: ошибка создания подписки для пользователя',
-            format_user_id=_format_user_id(user),
+            format_user_id=format_user_id_for_refund,
             error=error,
             exc_info=True,
         )
-        await db.rollback()
-        # Compensating refund: balance was already committed by subtract_user_balance
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                'Автопокупка тарифа: rollback не удался перед возвратом средств',
+                format_user_id=format_user_id_for_refund,
+            )
+        # Compensating refund: the balance was already committed by
+        # subtract_user_balance, while our extension/create was rolled back.
+        # Re-read the user by id: rollback expires ``user`` and touching it here
+        # would raise MissingGreenlet instead of returning the money.
+        refund_ok = False
         try:
             from app.database.crud.user import add_user_balance
 
-            await add_user_balance(
+            refund_user = await db.get(User, user_id)
+            if refund_user is None:
+                raise RuntimeError(f'user {user_id} not found for refund')
+            refunded = await add_user_balance(
                 db,
-                user,
+                refund_user,
                 final_price,
                 'Возврат: ошибка автопокупки тарифа',
                 create_transaction=True,
                 transaction_type=TransactionType.REFUND,
+                commit=False,
             )
+            if not refunded:
+                raise RuntimeError('add_user_balance returned False')
             # Restore promo offer if consumed
             if consume_promo and saved_promo_percent > 0:
-                user.promo_offer_discount_percent = saved_promo_percent
-                user.promo_offer_discount_source = saved_promo_source
-                user.promo_offer_discount_expires_at = saved_promo_expires
-                await db.commit()
+                refund_user.promo_offer_discount_percent = saved_promo_percent
+                refund_user.promo_offer_discount_source = saved_promo_source
+                refund_user.promo_offer_discount_expires_at = saved_promo_expires
+            await db.commit()
+            refund_ok = True
             logger.info(
                 '💰 Автопокупка тарифа: возврат средств после ошибки создания подписки',
-                format_user_id=_format_user_id(user),
+                format_user_id=format_user_id_for_refund,
                 refund_kopeks=final_price,
             )
         except Exception as refund_error:
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception(
+                    'Автопокупка тарифа: rollback не удался после неудачного возврата средств',
+                    format_user_id=format_user_id_for_refund,
+                )
             logger.critical(
                 'CRITICAL: Автопокупка тарифа: не удалось вернуть средства после ошибки создания подписки',
-                format_user_id=_format_user_id(user),
+                format_user_id=format_user_id_for_refund,
                 price_kopeks=final_price,
                 refund_error=refund_error,
+                refund_status='unknown',
+            )
+        if not refund_ok:
+            await _quarantine_cart_after_failed_refund(
+                user_id,
+                cart_data,
+                reason='Возврат: ошибка автопокупки тарифа',
+                format_user_id=format_user_id_for_refund,
             )
         return False
 
@@ -1109,9 +1450,26 @@ async def _auto_purchase_tariff(
                 action='create',
             )
 
-    # Очищаем корзину (per-subscription if subscription_id is in cart)
-    await _delete_cart_for_subscription(user.id, cart_data)
-    await clear_subscription_checkout_draft(user.id)
+    # Очищаем корзину (per-subscription if subscription_id is in cart).
+    # Post-commit cleanup is best effort: the purchase is already durable, so a
+    # Redis/FSM error here must not be reported as a failed purchase.
+    try:
+        await _delete_cart_for_subscription(user.id, cart_data)
+        await clear_subscription_checkout_draft(user.id)
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка тарифа: не удалось очистить корзину после покупки',
+            format_user_id=_format_user_id(user),
+            error=error,
+        )
+    # Триал→платный = активация, не продление.
+    _set_receipt(
+        receipt,
+        renewed=bool(existing_subscription) and not was_trial_conversion,
+        days=period_days,
+        end_date=subscription.end_date if subscription else None,
+        charged=final_price,
+    )
 
     # Уведомление администраторам (не зависит от наличия bot)
     try:
@@ -1136,7 +1494,7 @@ async def _auto_purchase_tariff(
         )
 
     # Send user notification only for Telegram users
-    if bot and user.telegram_id and settings.is_notifications_enabled():
+    if notify_user and bot and user.telegram_id and settings.is_notifications_enabled():
         try:
             texts = get_texts(getattr(user, 'language', 'ru'))
             period_label = format_period_description(period_days, getattr(user, 'language', 'ru'))
@@ -1214,6 +1572,8 @@ async def _auto_purchase_daily_tariff(
     cart_data: dict,
     *,
     bot: Bot | None = None,
+    receipt: dict | None = None,
+    notify_user: bool = True,
 ) -> bool:
     """Автоматическая покупка суточного тарифа из сохранённой корзины."""
 
@@ -1276,6 +1636,16 @@ async def _auto_purchase_daily_tariff(
     final_price, _, _ = PricingEngine.apply_stacked_discounts(daily_price, group_pct, offer_pct)
     consume_promo = offer_pct > 0
 
+    agreed_price = _agreed_price(cart_data)
+    if agreed_price > 0 and final_price > agreed_price:
+        logger.warning(
+            '🔁 Автопокупка суточного тарифа: цена выросла с момента оформления — пропускаем',
+            format_user_id=_format_user_id(user),
+            agreed_price=agreed_price,
+            final_price=final_price,
+        )
+        return False
+
     if final_price > 0 and user.balance_kopeks < final_price:
         logger.info(
             '🔁 Автопокупка суточного тарифа: у пользователя недостаточно средств (<)',
@@ -1284,6 +1654,90 @@ async def _auto_purchase_daily_tariff(
             final_price=final_price,
         )
         return False
+
+    # Resolve the target subscription BEFORE the debit.  A cart bound to a
+    # subscription that disappeared must not turn into a brand-new purchase.
+    if settings.is_multi_tariff_enabled():
+        from app.database.crud.subscription import get_active_subscriptions_by_user_id
+
+        active_subs = await get_active_subscriptions_by_user_id(db, user.id)
+        _cart_sub_id = cart_data.get('subscription_id')
+        if _cart_sub_id:
+            existing_subscription = next(
+                (s for s in active_subs if s.id == int(_cart_sub_id)),
+                None,
+            )
+            if existing_subscription is None:
+                logger.warning(
+                    '🔁 Автопокупка суточного тарифа: подписка из корзины исчезла — новую не создаём',
+                    subscription_id=_cart_sub_id,
+                    format_user_id=_format_user_id(user),
+                )
+                return False
+        else:
+            existing_subscription = next(
+                (s for s in active_subs if s.tariff_id == tariff_id),
+                None,
+            )
+    else:
+        existing_subscription = await get_subscription_by_user_id(db, user.id)
+        _cart_sub_id = cart_data.get('subscription_id')
+        if _cart_sub_id and existing_subscription is None:
+            logger.warning(
+                '🔁 Автопокупка: подписка из корзины не найдена — новую не создаём',
+                saved_subscription_id=_cart_sub_id,
+                format_user_id=_format_user_id(user),
+            )
+            return False
+        if existing_subscription is not None and _cart_sub_id and _safe_int(_cart_sub_id) != existing_subscription.id:
+            logger.warning(
+                '🔁 Автопокупка суточного тарифа: сохранённая подписка не совпадает с текущей — пропускаем',
+                saved_subscription_id=_cart_sub_id,
+                subscription_id=existing_subscription.id,
+                format_user_id=_format_user_id(user),
+            )
+            return False
+
+    # Re-validate immediately before the debit: a cart subscription that
+    # vanished must not be silently replaced by a new one.
+    if existing_subscription is not None:
+        if settings.is_multi_tariff_enabled():
+            from app.database.crud.subscription import get_subscription_by_id_for_user
+
+            fresh_sub = await get_subscription_by_id_for_user(db, existing_subscription.id, user.id)
+        else:
+            fresh_sub = await get_subscription_by_user_id(db, user.id)
+            if fresh_sub is not None and fresh_sub.id != existing_subscription.id:
+                fresh_sub = None
+        if fresh_sub is None:
+            logger.warning(
+                '🔁 Автопокупка суточного тарифа: подписка исчезла до списания — пропускаем',
+                subscription_id=existing_subscription.id,
+                format_user_id=_format_user_id(user),
+            )
+            return False
+        existing_subscription = fresh_sub
+
+    # Resolve squads BEFORE the debit (same atomicity reason as
+    # ``_auto_purchase_tariff``).
+    squads = tariff.allowed_squads or []
+    if not squads:
+        try:
+            all_servers, _ = await get_all_server_squads(db, available_only=True)
+        except Exception as error:
+            logger.error(
+                '❌ Автопокупка суточного тарифа: не удалось получить список серверов — не списываем',
+                format_user_id=_format_user_id(user),
+                tariff_id=tariff.id,
+                error=error,
+            )
+            return False
+        squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
+
+    # Capture before the debit: a rollback expires the ORM object and the
+    # compensation below must re-read it by id instead of touching attributes.
+    user_id = user.id
+    format_user_id = _format_user_id(user)
 
     # Списываем баланс за первый день
     try:
@@ -1311,30 +1765,8 @@ async def _auto_purchase_daily_tariff(
         )
         return False
 
-    # Получаем список серверов из тарифа
-    squads = tariff.allowed_squads or []
-    if not squads:
-        all_servers, _ = await get_all_server_squads(db, available_only=True)
-        squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
-
-    # Проверяем есть ли уже подписка
-    if settings.is_multi_tariff_enabled():
-        from app.database.crud.subscription import get_active_subscriptions_by_user_id
-
-        active_subs = await get_active_subscriptions_by_user_id(db, user.id)
-        _cart_sub_id = cart_data.get('subscription_id')
-        if _cart_sub_id:
-            existing_subscription = next(
-                (s for s in active_subs if s.id == int(_cart_sub_id)),
-                None,
-            )
-        else:
-            existing_subscription = next(
-                (s for s in active_subs if s.tariff_id == tariff_id),
-                None,
-            )
-    else:
-        existing_subscription = await get_subscription_by_user_id(db, user.id)
+    if receipt is not None:
+        receipt['debited'] = True
 
     try:
         if existing_subscription:
@@ -1389,10 +1821,21 @@ async def _auto_purchase_daily_tariff(
             await refresh_premium_states_for_tariff(db, existing_subscription, tariff)
 
             await db.commit()
-            await db.refresh(existing_subscription)
+            # Do NOT refresh inside this try: the row is already committed and a
+            # refresh failure must never be compensated as if nothing was saved.
+            try:
+                await db.refresh(existing_subscription)
+            except Exception as refresh_error:  # pragma: no cover - defensive
+                logger.warning(
+                    '⚠️ Автопокупка суточного тарифа: не удалось обновить объект после коммита',
+                    format_user_id=format_user_id,
+                    error=refresh_error,
+                )
             subscription = existing_subscription
         else:
-            # Создаём новую суточную подписку
+            # Создаём новую суточную подписку.  commit=False + один явный
+            # коммит: если коммит упадёт, подписка не останется созданной, и
+            # компенсация вернёт деньги ровно за одну откатанную операцию.
             # Суточность определяется через tariff.is_daily
             subscription = await create_paid_subscription(
                 db=db,
@@ -1402,6 +1845,7 @@ async def _auto_purchase_daily_tariff(
                 device_limit=tariff.device_limit,
                 connected_squads=squads,
                 tariff_id=tariff.id,
+                commit=False,
             )
             # Устанавливаем параметры для суточного списания
             subscription.last_daily_charge_at = datetime.now(UTC)
@@ -1411,34 +1855,66 @@ async def _auto_purchase_daily_tariff(
     except Exception as error:
         logger.error(
             '❌ Автопокупка суточного тарифа: ошибка создания подписки для пользователя',
-            format_user_id=_format_user_id(user),
+            format_user_id=format_user_id,
             error=error,
             exc_info=True,
         )
-        await db.rollback()
-        # Compensating refund: balance was already committed by subtract_user_balance
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                'Автопокупка суточного тарифа: rollback не удался перед возвратом средств',
+                format_user_id=format_user_id,
+            )
+        # Compensating refund: balance was already committed by subtract_user_balance.
+        # Re-read by id — the rollback expired ``user`` and touching it here would
+        # raise MissingGreenlet instead of returning the money.
+        refund_ok = False
         try:
             from app.database.crud.user import add_user_balance
 
-            await add_user_balance(
+            refund_user = await db.get(User, user_id)
+            if refund_user is None:
+                raise RuntimeError(f'user {user_id} not found for refund')
+            refunded = await add_user_balance(
                 db,
-                user,
+                refund_user,
                 final_price,
                 'Возврат: ошибка автопокупки суточного тарифа',
                 create_transaction=True,
                 transaction_type=TransactionType.REFUND,
+                commit=False,
             )
+            if not refunded:
+                raise RuntimeError('add_user_balance returned False')
+            await db.commit()
+            refund_ok = True
             logger.info(
                 '💰 Автопокупка суточного тарифа: возврат средств после ошибки создания подписки',
-                format_user_id=_format_user_id(user),
+                format_user_id=format_user_id,
                 refund_kopeks=final_price,
             )
         except Exception as refund_error:
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception(
+                    'Автопокупка суточного тарифа: rollback не удался после неудачного возврата средств',
+                    format_user_id=format_user_id,
+                )
             logger.critical(
                 'CRITICAL: Автопокупка суточного тарифа: не удалось вернуть средства',
-                format_user_id=_format_user_id(user),
+                format_user_id=format_user_id,
                 price_kopeks=final_price,
                 refund_error=refund_error,
+                refund_status='unknown',
+            )
+        if not refund_ok:
+            await _quarantine_cart_after_failed_refund(
+                user_id,
+                cart_data,
+                reason='Возврат: ошибка автопокупки суточного тарифа',
+                format_user_id=format_user_id,
             )
         return False
 
@@ -1484,9 +1960,25 @@ async def _auto_purchase_daily_tariff(
                 action='create',
             )
 
-    # Очищаем корзину (per-subscription if subscription_id is in cart)
-    await _delete_cart_for_subscription(user.id, cart_data)
-    await clear_subscription_checkout_draft(user.id)
+    # Очищаем корзину (per-subscription if subscription_id is in cart).
+    # Post-commit cleanup is best effort: the daily purchase is already durable.
+    try:
+        await _delete_cart_for_subscription(user.id, cart_data)
+        await clear_subscription_checkout_draft(user.id)
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка суточного тарифа: не удалось очистить корзину после покупки',
+            format_user_id=_format_user_id(user),
+            error=error,
+        )
+    # Суточный тариф: триал→платный = активация, иначе продление/смена.
+    _set_receipt(
+        receipt,
+        renewed=bool(existing_subscription) and not was_trial_conversion,
+        days=1,
+        end_date=subscription.end_date if subscription else None,
+        charged=final_price,
+    )
 
     # Уведомление администраторам (не зависит от наличия bot)
     try:
@@ -1511,7 +2003,7 @@ async def _auto_purchase_daily_tariff(
         )
 
     # Send user notification only for Telegram users
-    if bot and user.telegram_id and settings.is_notifications_enabled():
+    if notify_user and bot and user.telegram_id and settings.is_notifications_enabled():
         try:
             texts = get_texts(getattr(user, 'language', 'ru'))
 
@@ -1583,6 +2075,7 @@ async def _auto_add_devices(
     *,
     bot: Bot | None = None,
     manual: bool = False,
+    notify_user: bool = True,
 ) -> bool:
     """Auto-purchase devices from saved cart after balance topup."""
     from app.database.crud.user import lock_user_for_pricing, subtract_user_balance
@@ -1838,7 +2331,7 @@ async def _auto_add_devices(
         logger.warning('⚠️ Автопокупка устройств: не удалось отправить WebSocket уведомление', ws_error=ws_error)
 
     # Уведомление пользователю
-    if bot and user.telegram_id and settings.is_notifications_enabled():
+    if notify_user and bot and user.telegram_id and settings.is_notifications_enabled():
         texts = get_texts(getattr(user, 'language', 'ru'))
         try:
             message = texts.t(
@@ -1898,6 +2391,7 @@ async def _auto_add_traffic(
     *,
     bot: Bot | None = None,
     manual: bool = False,
+    notify_user: bool = True,
 ) -> bool:
     """Auto-purchase traffic from saved cart after balance topup."""
     from app.database.crud.subscription import add_subscription_traffic, get_subscription_by_user_id
@@ -2182,7 +2676,7 @@ async def _auto_add_traffic(
         logger.warning('⚠️ Автопокупка трафика: не удалось отправить WebSocket уведомление', ws_error=ws_error)
 
     # User notification
-    if bot and user.telegram_id and settings.is_notifications_enabled():
+    if notify_user and bot and user.telegram_id and settings.is_notifications_enabled():
         texts = get_texts(getattr(user, 'language', 'ru'))
         try:
             message = texts.t(
@@ -3129,6 +3623,8 @@ async def _process_single_cart(
     *,
     bot: Bot | None = None,
     manual: bool = False,
+    receipt: dict | None = None,
+    notify_user: bool = True,
 ) -> bool:
     """Process a single cart entry.  Returns True if purchase succeeded."""
     from app.database.crud.transaction import get_user_transactions
@@ -3212,15 +3708,15 @@ async def _process_single_cart(
             )
 
     if cart_mode == 'extend':
-        return await _auto_extend_subscription(db, user, cart_data, bot=bot)
+        return await _auto_extend_subscription(db, user, cart_data, bot=bot, receipt=receipt, notify_user=notify_user)
     if cart_mode == 'tariff_purchase':
-        return await _auto_purchase_tariff(db, user, cart_data, bot=bot)
+        return await _auto_purchase_tariff(db, user, cart_data, bot=bot, receipt=receipt, notify_user=notify_user)
     if cart_mode == 'daily_tariff_purchase':
-        return await _auto_purchase_daily_tariff(db, user, cart_data, bot=bot)
+        return await _auto_purchase_daily_tariff(db, user, cart_data, bot=bot, receipt=receipt, notify_user=notify_user)
     if cart_mode == 'add_devices':
-        return await _auto_add_devices(db, user, cart_data, bot=bot, manual=manual)
+        return await _auto_add_devices(db, user, cart_data, bot=bot, manual=manual, notify_user=notify_user)
     if cart_mode == 'add_traffic':
-        return await _auto_add_traffic(db, user, cart_data, bot=bot, manual=manual)
+        return await _auto_add_traffic(db, user, cart_data, bot=bot, manual=manual, notify_user=notify_user)
 
     logger.warning(
         'Автопокупка: неизвестный cart_mode, пропускаем',
@@ -3556,6 +4052,20 @@ async def auto_purchase_saved_cart_after_topup(
     if not carts_to_process:
         return False
 
+    # Explicit checkout carts are fulfilled only by the invoice bound to their
+    # token (see app.services.subscription_invoice). A plain top-up must never
+    # consume them through the legacy path.
+    bound_carts = [cart for cart in carts_to_process if cart.get('checkout_id')]
+    if bound_carts:
+        logger.info(
+            'Автопокупка: корзина привязана к конкретному счёту — legacy-путь её не трогает',
+            format_user_id=_format_user_id(user),
+            bound_count=len(bound_carts),
+        )
+        carts_to_process = [cart for cart in carts_to_process if not cart.get('checkout_id')]
+        if not carts_to_process:
+            return False
+
     # «Свежее намерение»: тихо списать баланс на подписку из корзины можно ТОЛЬКО
     # если пользователь недавно (в пределах окна) явно вошёл в поток «недостаточно
     # средств → корзина сохранена → выбрать оплату». Метку ставит user_cart_service
@@ -3609,6 +4119,8 @@ async def _process_legacy_generic_cart(
     cart_data: dict,
     *,
     bot: Bot | None = None,
+    receipt: dict | None = None,
+    notify_user: bool = True,
 ) -> bool:
     """Handle old-style carts without an explicit cart_mode (generic FSM carts)."""
     # Lazy imports to avoid circular dependency
@@ -3647,6 +4159,16 @@ async def _process_legacy_generic_cart(
         )
         return False
 
+    agreed_price = _agreed_price(cart_data)
+    if agreed_price > 0 and pricing.final_total > agreed_price:
+        logger.warning(
+            'Автопокупка: цена выросла с момента оформления — пропускаем',
+            format_user_id=_format_user_id(user),
+            agreed_price=agreed_price,
+            final_total=pricing.final_total,
+        )
+        return False
+
     if pricing.final_total > 0 and user.balance_kopeks < pricing.final_total:
         logger.info(
             'Автопокупка: у пользователя недостаточно средств',
@@ -3658,6 +4180,12 @@ async def _process_legacy_generic_cart(
 
     purchase_service = prepared.service
 
+    # Pessimistic by default: if submit_purchase raises after the debit was
+    # committed, the invoice must not release its claim and retry a second
+    # purchase.  Balance/validation failures happen before any debit.
+    if receipt is not None:
+        receipt['debited'] = True
+
     try:
         purchase_result = await purchase_service.submit_purchase(
             db,
@@ -3665,11 +4193,15 @@ async def _process_legacy_generic_cart(
             pricing,
         )
     except PurchaseBalanceError:
+        if receipt is not None:
+            receipt['debited'] = False
         logger.info(
             'Автопокупка: баланс пользователя изменился и стал недостаточным', format_user_id=_format_user_id(user)
         )
         return False
     except PurchaseValidationError as error:
+        if receipt is not None:
+            receipt['debited'] = False
         logger.error(
             'Автопокупка: не удалось подтвердить корзину пользователя',
             format_user_id=_format_user_id(user),
@@ -3683,6 +4215,12 @@ async def _process_legacy_generic_cart(
             error=error,
             exc_info=True,
         )
+        # submit_purchase debits with commit=False; a failure after the flush
+        # must not leave that debit pending in the caller's session.
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         return False
 
     await _delete_cart_for_subscription(user.id, cart_data)
@@ -3692,6 +4230,13 @@ async def _process_legacy_generic_cart(
     transaction = purchase_result.get('transaction')
     was_trial_conversion = purchase_result.get('was_trial_conversion', False)
     texts = get_texts(getattr(user, 'language', 'ru'))
+    _set_receipt(
+        receipt,
+        renewed=bool(prepared.context.subscription) and not was_trial_conversion,
+        days=selection.period.days,
+        end_date=subscription.end_date if subscription else None,
+        charged=pricing.final_total,
+    )
 
     if bot:
         try:
@@ -3713,7 +4258,7 @@ async def _process_legacy_generic_cart(
             )
 
         # Send user notification only for Telegram users
-        if user.telegram_id and settings.is_notifications_enabled():
+        if notify_user and user.telegram_id and settings.is_notifications_enabled():
             try:
                 period_label = format_period_description(
                     selection.period.days,

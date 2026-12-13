@@ -43,7 +43,17 @@ class SubscriptionRenewalError(Exception):
 
 
 class SubscriptionRenewalChargeError(SubscriptionRenewalError):
-    """Raised when the balance charge step fails."""
+    """Raised when the balance charge step fails.
+
+    ``charged=True`` means the debit was committed and could not be refunded,
+    so the caller must keep any checkout claim (a late provider payment must
+    not charge the same order again).  The default ``False`` means the user's
+    balance is unchanged and a claim may safely be released.
+    """
+
+    def __init__(self, message: str = '', *, charged: bool = False):
+        super().__init__(message)
+        self.charged = charged
 
 
 @dataclass(slots=True)
@@ -404,29 +414,39 @@ class SubscriptionRenewalService:
             )
             if not success:
                 raise SubscriptionRenewalChargeError('Failed to charge balance')
-            await db.refresh(user)
+            try:
+                await db.refresh(user)
+            except Exception as refresh_error:  # pragma: no cover - defensive
+                logger.warning(
+                    'Failed to refresh user after renewal charge; continuing with in-memory balance',
+                    user_id=user.id,
+                    error=refresh_error,
+                )
 
-        # Lock subscription row to prevent double-extension race
+        # Lock the subscription row and extend it inside one guarded block.
+        # If anything here fails after the charge was committed, the money must
+        # be refunded; only a failed refund keeps the exception marked as
+        # ``charged`` so the caller does not release the checkout claim.
         from sqlalchemy import select as sa_select
 
         from app.database.models import Subscription as SubscriptionModel
 
-        locked_result = await db.execute(
-            sa_select(SubscriptionModel)
-            .where(SubscriptionModel.id == subscription.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        subscription_before = locked_result.scalar_one()
-        old_end_date = subscription_before.end_date
-
-        # Determine expired state BEFORE extend_subscription mutates the object
-        now = datetime.now(UTC)
-        was_expired = subscription_before.status in ('expired', 'disabled', 'limited') or (
-            subscription_before.end_date is not None and subscription_before.end_date <= now
-        )
-
         try:
+            locked_result = await db.execute(
+                sa_select(SubscriptionModel)
+                .where(SubscriptionModel.id == subscription.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            subscription_before = locked_result.scalar_one()
+            old_end_date = subscription_before.end_date
+
+            # Determine expired state BEFORE extend_subscription mutates the object
+            now = datetime.now(UTC)
+            was_expired = subscription_before.status in ('expired', 'disabled', 'limited') or (
+                subscription_before.end_date is not None and subscription_before.end_date <= now
+            )
+
             # Классическое продление — настоящая покупка: конвертируем триал
             # и в классическом режиме без tariff_id (иначе он остался бы
             # триалом с платным сроком).
@@ -436,50 +456,82 @@ class SubscriptionRenewalService:
                 period_days,
                 convert_trial=True,
             )
-        except Exception:
-            # Session may be in a failed state after a broken commit — rollback first
+        except Exception as extension_error:
+            # Session may be in a failed state after a broken commit — rollback first.
+            # The rollback expires ``user``; capture the id first and re-read a
+            # fresh row so the refund does not die with MissingGreenlet.
+            user_id = user.id
             await db.rollback()
 
-            # Compensate: refund the charged balance since extension failed
-            if charge_from_balance > 0 or (consume_promo_offer and saved_promo_percent > 0):
+            refund_user = None
+            try:
+                refund_user = await db.get(User, user_id)
+            except Exception as reload_error:  # pragma: no cover - defensive
+                logger.critical(
+                    'CRITICAL: Failed to reload user before renewal refund',
+                    user_id=user_id,
+                    refund_error=reload_error,
+                )
+
+            charged_but_not_refunded = False
+            if charge_from_balance > 0:
                 try:
                     from app.database.crud.user import add_user_balance
 
-                    if charge_from_balance > 0:
-                        refunded = await add_user_balance(
-                            db,
-                            user,
-                            charge_from_balance,
-                            'Возврат: ошибка продления подписки',
-                            create_transaction=True,
-                            transaction_type=TransactionType.REFUND,
-                        )
-                        if not refunded:
-                            logger.critical(
-                                'CRITICAL: add_user_balance returned False during refund',
-                                charge_from_balance=charge_from_balance,
-                                user_id=user.id,
-                            )
-
-                    # Restore consumed promo offer fields
-                    if consume_promo_offer and saved_promo_percent > 0:
-                        user.promo_offer_discount_percent = saved_promo_percent
-                        user.promo_offer_discount_source = saved_promo_source
-                        user.promo_offer_discount_expires_at = saved_promo_expires
-                        await db.commit()
-                        logger.info(
-                            'Restored promo offer after failed extension',
-                            user_id=user.id,
-                            restored_percent=saved_promo_percent,
+                    if refund_user is None:
+                        raise RuntimeError(f'user {user_id} not found for refund')
+                    refunded = await add_user_balance(
+                        db,
+                        refund_user,
+                        charge_from_balance,
+                        'Возврат: ошибка продления подписки',
+                        create_transaction=True,
+                        transaction_type=TransactionType.REFUND,
+                    )
+                    if not refunded:
+                        charged_but_not_refunded = True
+                        logger.critical(
+                            'CRITICAL: add_user_balance returned False during refund',
+                            charge_from_balance=charge_from_balance,
+                            user_id=user_id,
                         )
                 except Exception as refund_error:
+                    charged_but_not_refunded = True
                     logger.critical(
                         'CRITICAL: Failed to refund kopeks to user after extension failure',
                         charge_from_balance=charge_from_balance,
-                        user_id=user.id,
+                        user_id=user_id,
                         refund_error=refund_error,
                     )
-            raise
+
+            # Restore consumed promo offer fields (money was not charged for it)
+            if consume_promo_offer and saved_promo_percent > 0:
+                try:
+                    promo_user = refund_user
+                    if promo_user is None:
+                        promo_user = await db.get(User, user_id)
+                    if promo_user is None:
+                        raise RuntimeError(f'user {user_id} not found for promo restore')
+                    promo_user.promo_offer_discount_percent = saved_promo_percent
+                    promo_user.promo_offer_discount_source = saved_promo_source
+                    promo_user.promo_offer_discount_expires_at = saved_promo_expires
+                    await db.commit()
+                    logger.info(
+                        'Restored promo offer after failed extension',
+                        user_id=user_id,
+                        restored_percent=saved_promo_percent,
+                    )
+                except Exception as refund_error:
+                    logger.critical(
+                        'CRITICAL: Failed to restore promo offer after extension failure',
+                        user_id=user_id,
+                        refund_error=refund_error,
+                    )
+
+            raise SubscriptionRenewalChargeError(
+                'Failed to complete renewal after charge',
+                charged=charged_but_not_refunded,
+            ) from extension_error
 
         # Support both SubscriptionRenewalPricing (server_ids, details) and RenewalPricing (breakdown)
         if isinstance(pricing, SubscriptionRenewalPricing):
@@ -621,8 +673,19 @@ class SubscriptionRenewalService:
                     error=error,
                 )
 
-        await db.refresh(user)
-        await db.refresh(subscription_after)
+        # A refresh failure here must not escape after the charge/subscription
+        # commit: callers would otherwise see an error and might release the
+        # checkout claim although the renewal succeeded.
+        try:
+            await db.refresh(user)
+            await db.refresh(subscription_after)
+        except Exception as refresh_error:  # pragma: no cover - defensive
+            logger.warning(
+                'Failed to refresh renewal rows after commit',
+                user_id=user.id,
+                subscription_id=subscription_after.id,
+                error=refresh_error,
+            )
 
         if transaction and old_end_date and subscription_after.end_date:
             await with_admin_notification_service(

@@ -96,45 +96,46 @@ def test_select_tariff_period_resolves_and_pins_target_subscription_id() -> None
 # ---------------------------------------------------------------------------
 
 
-def test_confirm_tariff_purchase_reads_target_subscription_id_from_fsm() -> None:
-    """REGRESSION: ``confirm_tariff_purchase`` must read
-    ``target_subscription_id`` from FSM state BEFORE falling back to
+def test_confirm_tariff_purchase_reads_pinned_subscription_from_quote() -> None:
+    """REGRESSION: ``confirm_tariff_purchase`` must take the target
+    subscription from the immutable quote BEFORE falling back to
     ``get_subscription_by_user_and_tariff``.
+
+    The id is pinned at preview time and stored server-side in the quote, not
+    in mutable FSM state: the button carries only the quote id, and editing FSM
+    cannot repoint it.
     """
     source = TARIFF_PURCHASE_PATH.read_text(encoding='utf-8')
     tree = ast.parse(source)
     func = _find_async_function(tree, 'confirm_tariff_purchase')
     body = _function_source(source, func)
 
-    assert 'target_subscription_id' in body, (
-        'confirm_tariff_purchase must read target_subscription_id from FSM state to '
-        'pin the exact subscription user confirmed on — without it, this handler '
-        'races with concurrent panel webhooks and produces the duplicate-key bug'
+    assert "quote.get('subscription_id')" in body, (
+        'confirm_tariff_purchase must take the target subscription from the '
+        'immutable quote to pin the exact subscription the user confirmed on — '
+        'without it, this handler races with concurrent panel webhooks and '
+        'produces the duplicate-key bug'
     )
 
     # Must call the ownership-checked lookup, not the unscoped one.
     # ``get_subscription_by_id_for_user`` enforces ``Subscription.user_id == user_id``
-    # which is the IDOR protection we want at the FSM-deserialization
+    # which is the IDOR protection we want at the quote-deserialization
     # boundary (the pinned id could in principle be stale or tampered).
     assert 'get_subscription_by_id_for_user' in body, (
         'confirm_tariff_purchase must look up the pinned subscription via '
         'get_subscription_by_id_for_user (IDOR-safe), not the unscoped variant'
     )
 
-    # The order must be: pinned-id FIRST, fallback SECOND. We compare
-    # the index of the .get('target_subscription_id') READ against the
-    # actual CALL to get_subscription_by_user_and_tariff (with paren —
-    # not the import line, which mentions the name without calling it).
-    pinned_idx = body.find("'target_subscription_id'")
-    if pinned_idx < 0:
-        pinned_idx = body.find('"target_subscription_id"')
+    # The order must be: pinned-id FIRST, fallback SECOND.
+    pinned_idx = body.find("quote.get('subscription_id')")
     fallback_call_idx = body.find('get_subscription_by_user_and_tariff(')
-    assert pinned_idx >= 0, 'target_subscription_id read not found in confirm body'
+    assert pinned_idx >= 0, 'quote subscription_id read not found in confirm body'
     assert fallback_call_idx >= 0, 'tariff-level fallback CALL not found in confirm body'
     assert pinned_idx < fallback_call_idx, (
-        f'confirm_tariff_purchase must READ target_subscription_id from FSM '
-        f'BEFORE calling get_subscription_by_user_and_tariff. Reversing the '
-        f'order re-introduces the race. (pinned_idx={pinned_idx}, call_idx={fallback_call_idx})'
+        f'confirm_tariff_purchase must READ the pinned subscription from the '
+        f'quote BEFORE calling get_subscription_by_user_and_tariff. Reversing '
+        f'the order re-introduces the race. (pinned_idx={pinned_idx}, '
+        f'call_idx={fallback_call_idx})'
     )
 
 
@@ -167,17 +168,17 @@ def test_confirm_tariff_purchase_guards_against_tariff_divergence() -> None:
 
 def test_confirm_tariff_purchase_does_not_use_only_tariff_lookup() -> None:
     """Pre-fix shape: confirm_tariff_purchase ran a single
-    ``get_subscription_by_user_and_tariff`` call with no FSM-pinned
-    override. Detect a regression to that shape.
+    ``get_subscription_by_user_and_tariff`` call with no pinned
+    subscription. Detect a regression to that shape.
     """
     source = TARIFF_PURCHASE_PATH.read_text(encoding='utf-8')
     tree = ast.parse(source)
     func = _find_async_function(tree, 'confirm_tariff_purchase')
     body = _function_source(source, func)
 
-    # If `target_subscription_id` is absent, the fix has been removed.
-    assert 'target_subscription_id' in body, (
-        'confirm_tariff_purchase no longer pins the FSM target_subscription_id — '
+    # If the quote-pinned subscription id is absent, the fix has been removed.
+    assert "quote.get('subscription_id')" in body, (
+        'confirm_tariff_purchase no longer uses the immutable quote subscription id — '
         'this re-opens the race-condition bug fixed by commit handling the '
         'two-subscriptions-same-tariff renewal scenario'
     )
