@@ -1010,6 +1010,7 @@
   "CHANGE_DEVICES_SUCCESS_INCREASE": "\n    ✅ تعداد دستگاه افزایش یافت!\n\n    📱 قبلی: {old_count} → جدید: {new_count}\n    💰 کسر: {amount}\n",
   "CHANGE_DEVICES_TITLE": "📱 تغییر تعداد دستگاه",
   "CHANGE_TARIFF_BUTTON": "📦 تعرفه",
+  "CHECKOUT_PREPARE_ERROR": "⚠️ آماده‌سازی سفارش برای پرداخت ممکن نشد. لطفاً یک دقیقه دیگر دوباره تلاش کنید.",
   "TARIFF_PURCHASE_AFTER_PAYMENT_LINE": "\nپس از پرداخت: {amount}",
   "TARIFF_PURCHASE_ALREADY_ACTIVE": "تعرفه «{name}» هم‌اکنون فعال است ({days} روز). از طریق «اشتراک‌های من» تمدید کنید.",
   "TARIFF_PURCHASE_ALREADY_ACTIVE_SUB": "❌ شما هم‌اکنون اشتراک فعالی برای این تعرفه دارید",

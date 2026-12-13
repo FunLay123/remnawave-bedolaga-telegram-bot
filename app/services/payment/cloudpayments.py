@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
 from app.services.cloudpayments_service import CloudPaymentsAPIError
+from app.services.subscription_invoice import checkout_owns_result, invoice_metadata
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
 
@@ -94,6 +95,7 @@ class CloudPaymentsPaymentMixin:
             'language': language or settings.DEFAULT_LANGUAGE,
             'telegram_id': telegram_id,
         }
+        metadata = invoice_metadata(metadata)
 
         # Create local payment record
         local_payment = await payment_module.create_cloudpayments_payment(
@@ -333,13 +335,15 @@ class CloudPaymentsPaymentMixin:
             user_id_display=user_id_display,
         )
 
-        # Send notification to user
+        # Send notification to user unless this invoice is a token-bound checkout:
+        # its single result message is sent by finish_checkout.
         try:
-            await self._send_cloudpayments_success_notification(
-                user=user,
-                amount_kopeks=amount_kopeks,
-                transaction=transaction,
-            )
+            if not await checkout_owns_result(user.id, cp_metadata):
+                await self._send_cloudpayments_success_notification(
+                    user=user,
+                    amount_kopeks=amount_kopeks,
+                    transaction=transaction,
+                )
         except Exception as error:
             logger.exception('Ошибка отправки уведомления CloudPayments', error=error)
 
@@ -383,9 +387,9 @@ class CloudPaymentsPaymentMixin:
 
         # Автопокупка из сохранённой корзины и уведомление о корзине
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
 
-            await send_cart_notification_after_topup(user, amount_kopeks, db, getattr(self, 'bot', None))
+            await complete_topup_after_credit(db, user, amount_kopeks, getattr(self, 'bot', None), cp_metadata)
         except Exception as error:
             logger.exception('Ошибка автопокупки после CloudPayments', error=error)
 

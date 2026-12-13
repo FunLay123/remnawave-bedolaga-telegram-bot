@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
+from app.services.subscription_invoice import checkout_owns_result, invoice_metadata
 from app.services.wata_service import WataAPIError, WataService
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
@@ -149,6 +150,7 @@ class WataPaymentMixin:
             'response': response,
             'language': language or settings.DEFAULT_LANGUAGE,
         }
+        metadata = invoice_metadata(metadata)
 
         local_payment = await payment_module.create_wata_payment(
             db=db,
@@ -575,7 +577,12 @@ class WataPaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки админ уведомления WATA', error=error)
 
-        if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
+        if (
+            getattr(self, 'bot', None)
+            and user.telegram_id
+            and settings.is_notifications_enabled()
+            and not await checkout_owns_result(user.id, existing_metadata)
+        ):
             try:
                 keyboard = await self.build_topup_success_keyboard(user)
                 await self.bot.send_message(
@@ -592,9 +599,11 @@ class WataPaymentMixin:
                 logger.error('Ошибка отправки уведомления пользователю WATA', error=error)
 
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
 
-            await send_cart_notification_after_topup(user, payment.amount_kopeks, db, getattr(self, 'bot', None))
+            await complete_topup_after_credit(
+                db, user, payment.amount_kopeks, getattr(self, 'bot', None), existing_metadata
+            )
         except Exception as error:
             logger.debug('Не удалось отправить напоминание о корзине после WATA', error=error)
 

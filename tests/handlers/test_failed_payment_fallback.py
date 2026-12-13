@@ -362,7 +362,7 @@ async def test_yookassa_manual_check_renders_fallback_after_proactive_message(mo
     monkeypatch.setattr(
         yookassa_handlers,
         'build_payment_fallback',
-        lambda user, amount, method: ('fallback text', 'fallback markup'),
+        lambda user, amount, method, *_: ('fallback text', 'fallback markup'),
     )
 
     fake_cache = _FakeCache()
@@ -419,9 +419,12 @@ async def test_heleket_manual_check_renders_fallback(monkeypatch: pytest.MonkeyP
     payment = _yookassa_payment(status='cancel')
     payment.yookassa_payment_id = 'unused'
     payment.is_paid = False
+    payment.metadata_json = {'checkout_id': 'abcdef1234567890'}
 
     async def fake_get_payment(db, local_id):
         return payment
+
+    builder_calls: list[tuple] = []
 
     monkeypatch.setattr(
         'app.database.crud.heleket.get_heleket_payment_by_id',
@@ -435,7 +438,15 @@ async def test_heleket_manual_check_renders_fallback(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         heleket_handlers,
         'build_payment_fallback',
-        lambda user, amount, method: ('heleket fallback', 'fallback markup'),
+        lambda user, amount, method, *args: (
+            builder_calls.append((user, amount, method, args)) or ('heleket fallback', 'fallback markup')
+        ),
+    )
+    # The explicit order is live; the stale/paid guard has dedicated tests.
+    monkeypatch.setattr(
+        heleket_handlers,
+        'checkout_allows_alternative_payment',
+        AsyncMock(return_value=True),
     )
 
     callback = SimpleNamespace(
@@ -449,3 +460,5 @@ async def test_heleket_manual_check_renders_fallback(monkeypatch: pytest.MonkeyP
 
     callback.message.edit_text.assert_awaited_once()
     assert callback.message.edit_text.await_args.args[0] == 'heleket fallback'
+    # Switching provider must keep the explicit checkout bound to the same order.
+    assert builder_calls == [(payment.user, payment.amount_kopeks, 'heleket', ('abcdef1234567890',))]

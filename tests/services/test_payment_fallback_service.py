@@ -162,6 +162,16 @@ def test_build_payment_fallback_uses_amount_and_filters_only_failed_method(payme
     assert 'https://t.me/support_team' in _urls(markup)
 
 
+def test_build_payment_fallback_keeps_checkout_token(payment_methods: None) -> None:
+    from app.services.payment_fallback_service import build_payment_fallback
+
+    _, markup = build_payment_fallback(_user(), 50000, 'yookassa', 'abcdef1234567890')
+
+    callbacks = _callbacks(markup)
+    assert 'topup_amount|yookassa_sbp|50000|abcdef1234567890' in callbacks
+    assert 'topup_amount|heleket|50000|abcdef1234567890' in callbacks
+
+
 def test_build_payment_fallback_hides_internal_support(payment_methods: None) -> None:
     from app.services.payment_fallback_service import build_payment_fallback
 

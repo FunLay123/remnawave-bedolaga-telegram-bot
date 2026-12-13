@@ -100,6 +100,7 @@ async def test_preview_uses_engine_price_with_extra_devices(monkeypatch):
         await db.commit()
 
         monkeypatch.setattr(m.user_cart_service, 'save_user_cart', AsyncMock())
+        monkeypatch.setattr(m, 'save_manual_quote', AsyncMock(return_value='abcdef1234567890'))
 
         callback = _callback(f'tariff_period:{tariff.id}:30')
         await m.select_tariff_period.__wrapped__(callback, user, db, _state())
@@ -140,6 +141,7 @@ async def test_purchase_confirmation_matches_compact_renewal_layout(monkeypatch)
         await db.commit()
 
         monkeypatch.setattr(m.user_cart_service, 'save_user_cart', AsyncMock())
+        monkeypatch.setattr(m, 'save_manual_quote', AsyncMock(return_value='abcdef1234567890'))
 
         callback = _callback(f'tariff_period:{tariff.id}:30')
         await m.select_tariff_period.__wrapped__(callback, user, db, _state())
@@ -197,6 +199,7 @@ async def test_confirmation_shows_referral_carry_note(monkeypatch):
         await db.commit()
 
         monkeypatch.setattr(m.user_cart_service, 'save_user_cart', AsyncMock())
+        monkeypatch.setattr(m, 'save_manual_quote', AsyncMock(return_value='abcdef1234567890'))
 
         callback = _callback(f'tariff_period:{tariff.id}:30')
         await m.select_tariff_period.__wrapped__(callback, user, db, _state())

@@ -41,6 +41,7 @@ class StarsPaymentResult:
     old_balance_kopeks: int | None = None
     new_balance_kopeks: int | None = None
     already_processed: bool = False
+    checkout_handled: bool = False
 
     def __bool__(self) -> bool:
         return self.success
@@ -217,6 +218,7 @@ class TelegramStarsMixin:
                 amount_kopeks=amount_kopeks,
                 stars_amount=stars_amount,
                 telegram_payment_charge_id=telegram_payment_charge_id,
+                payload=payload,
             )
 
         except Exception as error:
@@ -606,6 +608,7 @@ class TelegramStarsMixin:
         amount_kopeks: int,
         stars_amount: int,
         telegram_payment_charge_id: str,
+        payload: str = '',
     ) -> StarsPaymentResult:
         """Начисляет баланс пользователю после оплаты Stars и запускает автопокупку."""
 
@@ -709,10 +712,18 @@ class TelegramStarsMixin:
                 logger.error('Ошибка отправки уведомления о пополнении Stars', error=error, exc_info=True)
 
         # Проверяем наличие сохраненной корзины для возврата к оформлению подписки
+        checkout_handled = False
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
+            from app.services.subscription_invoice import payload_metadata
 
-            await send_cart_notification_after_topup(user, amount_kopeks, db, getattr(self, 'bot', None))
+            checkout_handled = await complete_topup_after_credit(
+                db,
+                user,
+                amount_kopeks,
+                getattr(self, 'bot', None),
+                payload_metadata(payload, user.id),
+            )
         except Exception as error:  # pragma: no cover - диагностический лог
             logger.error(
                 'Ошибка при работе с сохраненной корзиной для пользователя', user_id=user.id, error=error, exc_info=True
@@ -729,4 +740,5 @@ class TelegramStarsMixin:
             amount_kopeks=amount_kopeks,
             old_balance_kopeks=old_balance,
             new_balance_kopeks=new_balance_kopeks,
+            checkout_handled=checkout_handled,
         )

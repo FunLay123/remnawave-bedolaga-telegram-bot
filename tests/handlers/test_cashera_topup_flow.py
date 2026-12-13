@@ -109,6 +109,50 @@ async def test_disabled_method_is_refused(monkeypatch):
     assert callback.answer.call_args.kwargs.get('show_alert') is True
 
 
+@pytest.mark.asyncio
+async def test_direct_method_with_token_keeps_checkout_binding(monkeypatch):
+    from app.services.subscription_invoice import current_checkout_token
+
+    token = 'abcdef1234567890'
+    seen = {}
+
+    async def fake_prompt(message, db_user, state, method_code):
+        seen['token'] = current_checkout_token()
+        seen['state'] = await state.get_data()
+
+    monkeypatch.setattr(cashera_handlers, '_prompt_amount', fake_prompt)
+    state = _state()
+    callback = _callback(f'topup_cashera_m_card|{token}')
+
+    await cashera_handlers.start_cashera_direct_method(callback, _user(), state)
+
+    assert seen['token'] == token
+    assert seen['state']['checkout_token'] == token
+
+
+@pytest.mark.asyncio
+async def test_amount_keyboard_carries_checkout_token(monkeypatch):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    from app.services.subscription_invoice import invoice_context
+
+    token = 'abcdef1234567890'
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text='500 ₽', callback_data='topup_amount|cashera|50000')]]
+    )
+    monkeypatch.setattr(cashera_handlers, 'get_topup_amount_keyboard', AsyncMock(return_value=keyboard))
+    message = MagicMock()
+    message.edit_text = AsyncMock()
+    message.message_id = 10
+    message.chat = SimpleNamespace(id=7)
+
+    with invoice_context(token):
+        await cashera_handlers._prompt_amount(message, _user(), _state(), 'card')
+
+    bound = message.edit_text.call_args.kwargs['reply_markup']
+    assert bound.inline_keyboard[0][0].callback_data == f'topup_amount|cashera|50000|{token}'
+
+
 class _FakePaymentService:
     h2h = None
 

@@ -8,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import TransactionType, User
 from app.services.subscription_auto_purchase_service import (
+    AutoExtendContext,
+    _auto_extend_subscription,
     _auto_purchase_daily_tariff,
     auto_purchase_saved_cart_after_topup,
 )
@@ -20,6 +22,22 @@ from app.services.subscription_purchase_service import (
     PurchaseServersConfig,
     PurchaseTrafficConfig,
 )
+
+
+@pytest.fixture(autouse=True)
+def _locked_subscription_alias(monkeypatch):
+    """These unit tests mock the plain getter; the locked getter must follow it.
+
+    The real locked getter issues its own SELECT ... FOR UPDATE.  Here the DB is
+    an AsyncMock, so alias it to whatever ``get_subscription_by_id_for_user`` the
+    test installed; the lock query itself is covered by the SQLite scenario test.
+    """
+    import app.database.crud.subscription as subscription_crud
+
+    async def _locked(db, subscription_id, user_id):
+        return await subscription_crud.get_subscription_by_id_for_user(db, subscription_id, user_id)
+
+    monkeypatch.setattr(subscription_crud, 'get_subscription_by_id_for_user_locked', _locked)
 
 
 @pytest.fixture(autouse=True)
@@ -1325,6 +1343,124 @@ def _patch_daily_autopurchase(monkeypatch, subscription, tariff, user) -> AsyncM
     return AsyncMock(spec=AsyncSession)
 
 
+async def test_tariff_change_prices_the_target_tariff_not_the_old_one(monkeypatch):
+    """Корзина со сменой тарифа не должна считать старую цену для нового тарифа."""
+    from app.services.pricing_engine import pricing_engine
+    from app.services.subscription_auto_purchase_service import _prepare_auto_extend_context
+
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: True)
+    subscription = SimpleNamespace(
+        id=7,
+        user_id=1,
+        tariff_id=5,
+        is_trial=False,
+        status='active',
+        end_date=datetime.now(UTC) + timedelta(days=10),
+    )
+    target = SimpleNamespace(
+        id=9, name='Target', is_active=True, is_daily=False, device_limit=2, period_prices={'30': 15000}
+    )
+    user = SimpleNamespace(id=1, language='ru', balance_kopeks=100000)
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_id_for_user',
+        AsyncMock(return_value=subscription),
+    )
+    monkeypatch.setattr('app.database.crud.tariff.get_tariff_by_id', AsyncMock(return_value=target))
+    monkeypatch.setattr('app.database.crud.user.lock_user_for_pricing', AsyncMock(return_value=user))
+    monkeypatch.setattr('app.utils.promo_offer.get_user_active_promo_discount_percent', lambda _user: 0)
+    target_price = AsyncMock(return_value=SimpleNamespace(final_total=15000, original_total=15000))
+    old_price = AsyncMock(return_value=SimpleNamespace(final_total=9900, original_total=9900))
+    monkeypatch.setattr(pricing_engine, 'calculate_tariff_purchase_price', target_price)
+    monkeypatch.setattr(pricing_engine, 'calculate_renewal_price', old_price)
+
+    prepared = await _prepare_auto_extend_context(
+        AsyncMock(),
+        user,
+        {'subscription_id': 7, 'tariff_id': 9, 'period_days': 30},
+    )
+
+    assert prepared is not None
+    assert prepared.price_kopeks == 15000
+    target_price.assert_awaited_once()
+    old_price.assert_not_called()
+
+
+async def test_bound_renewal_is_rejected_after_tariff_changed(monkeypatch):
+    """Старый привязанный checkout не должен переключать подписку обратно."""
+    from app.services.pricing_engine import pricing_engine
+    from app.services.subscription_auto_purchase_service import _prepare_auto_extend_context
+
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: True)
+    subscription = SimpleNamespace(
+        id=7,
+        user_id=1,
+        tariff_id=9,  # user already switched to the new tariff
+        is_trial=False,
+        status='active',
+        end_date=datetime.now(UTC) + timedelta(days=10),
+    )
+    stale_target = SimpleNamespace(
+        id=5, name='Old', is_active=True, is_daily=False, device_limit=2, period_prices={'30': 9900}
+    )
+    user = SimpleNamespace(id=1, telegram_id=101, email=None, language='ru', balance_kopeks=100000)
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_id_for_user',
+        AsyncMock(return_value=subscription),
+    )
+    monkeypatch.setattr('app.database.crud.tariff.get_tariff_by_id', AsyncMock(return_value=stale_target))
+    monkeypatch.setattr('app.database.crud.user.lock_user_for_pricing', AsyncMock(return_value=user))
+    monkeypatch.setattr('app.utils.promo_offer.get_user_active_promo_discount_percent', lambda _user: 0)
+    renew_price = AsyncMock(return_value=SimpleNamespace(final_total=9900, original_total=9900))
+    target_price = AsyncMock(return_value=SimpleNamespace(final_total=9900, original_total=9900))
+    monkeypatch.setattr(pricing_engine, 'calculate_renewal_price', renew_price)
+    monkeypatch.setattr(pricing_engine, 'calculate_tariff_purchase_price', target_price)
+
+    prepared = await _prepare_auto_extend_context(
+        AsyncMock(),
+        user,
+        {
+            'subscription_id': 7,
+            'tariff_id': 5,
+            'period_days': 30,
+            'cart_mode': 'extend',
+            'checkout_id': 'abcdef1234567890',
+        },
+    )
+
+    assert prepared is None
+    renew_price.assert_not_called()
+    target_price.assert_not_called()
+
+
+async def test_daily_autopurchase_does_not_create_new_subscription_when_cart_sub_disappeared(monkeypatch):
+    """Корзина ссылается на исчезнувшую подписку — не создаём новую и не списываем."""
+    subscription = SimpleNamespace(
+        id=7,
+        user_id=1,
+        is_trial=False,
+        start_date=datetime.now(UTC) - timedelta(days=5),
+        end_date=datetime.now(UTC) + timedelta(days=20),
+        base_trial_end_date=None,
+        autopay_enabled=False,
+        traffic_limit_gb=10,
+        device_limit=2,
+        connected_squads=['squad'],
+        tariff_id=5,
+    )
+    tariff = _daily_tariff()
+    user = _daily_user()
+    db = _patch_daily_autopurchase(monkeypatch, subscription, tariff, user)
+
+    result = await _auto_purchase_daily_tariff(db, user, {'tariff_id': 5, 'subscription_id': 999})
+
+    assert result is False
+    from app.database.crud.user import subtract_user_balance
+
+    subtract_user_balance.assert_not_called()  # type: ignore[attr-defined]
+
+
 async def test_daily_autopurchase_trial_conversion_carries_only_referral_tail(monkeypatch):
     """Суточная автопокупка, конвертируя триал, не сжигает реферальный хвост days_only."""
     before = datetime.now(UTC)
@@ -1403,3 +1539,725 @@ async def test_daily_autopurchase_paid_row_keeps_daily_reset_semantics(monkeypat
     assert subscription.end_date < before + timedelta(days=2)
     # Дефолт автоплатежа на продлении платной строки не применяется.
     assert subscription.autopay_enabled is False
+
+
+async def test_daily_autopurchase_refresh_failure_after_commit_is_not_refunded(monkeypatch):
+    """A committed daily row must never be compensated because refresh failed."""
+    before = datetime.now(UTC)
+    subscription = SimpleNamespace(
+        id=8,
+        user_id=1,
+        is_trial=False,
+        start_date=before - timedelta(days=40),
+        end_date=before + timedelta(days=3),
+        base_trial_end_date=None,
+        autopay_enabled=False,
+        status='active',
+        traffic_limit_gb=5,
+        device_limit=1,
+        connected_squads=['old'],
+        tariff_id=99,
+        last_daily_charge_at=None,
+        is_daily_paused=True,
+    )
+    tariff = _daily_tariff()
+    user = _daily_user()
+    db = _patch_daily_autopurchase(monkeypatch, subscription, tariff, user)
+    db.refresh = AsyncMock(side_effect=RuntimeError('refresh failed'))
+    refund = AsyncMock()
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+
+    result = await _auto_purchase_daily_tariff(db, user, {'tariff_id': 5})
+
+    assert result is True
+    refund.assert_not_awaited()
+    assert subscription.end_date > before
+
+
+async def test_auto_extend_refunds_when_tariff_changes_between_debit_and_apply(monkeypatch):
+    """The locked re-read after the debit must reject a concurrent tariff switch."""
+    original = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=5,
+        end_date=datetime.now(UTC) + timedelta(days=10),
+        is_trial=False,
+        status='active',
+    )
+    changed = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=6,
+        end_date=original.end_date,
+        is_trial=False,
+        status='active',
+    )
+    prepared = AutoExtendContext(
+        subscription=original,
+        period_days=30,
+        price_kopeks=10_000,
+        description='Продление',
+        tariff_id=5,
+    )
+    user = SimpleNamespace(
+        id=7,
+        telegram_id=777,
+        language='ru',
+        balance_kopeks=100_000,
+        promo_offer_discount_percent=0,
+        promo_offer_discount_source=None,
+        promo_offer_discount_expires_at=None,
+    )
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    monkeypatch.setattr(auto_mod, '_prepare_auto_extend_context', AsyncMock(return_value=prepared))
+    monkeypatch.setattr(auto_mod, 'subtract_user_balance', AsyncMock(return_value=True))
+    extend = AsyncMock()
+    monkeypatch.setattr(auto_mod, 'extend_subscription', extend)
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_id_for_user_locked',
+        AsyncMock(return_value=changed),
+    )
+    monkeypatch.setattr(
+        'app.database.crud.tariff.get_tariff_by_id',
+        AsyncMock(return_value=SimpleNamespace(id=5, is_active=True)),
+    )
+    refund = AsyncMock(return_value=True)
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    refund_user = SimpleNamespace(id=7)
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=refund_user)
+
+    result = await _auto_extend_subscription(
+        db,
+        user,
+        {'cart_mode': 'extend', 'checkout_id': 'abcdef1234567890', 'tariff_id': 5},
+    )
+
+    assert result is False
+    extend.assert_not_awaited()
+    refund.assert_awaited_once()
+    assert refund.await_args.args[1] is refund_user
+    assert refund.await_args.args[2] == 10_000
+
+
+@pytest.mark.parametrize('failure_stage', ['lock', 'tariff', 'traffic'])
+async def test_auto_extend_refunds_when_post_debit_work_raises(monkeypatch, failure_stage):
+    """No DB/panel error after the commit may leave the user charged."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    original = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=5,
+        end_date=datetime.now(UTC) + timedelta(days=10),
+        is_trial=True,
+        status='active',
+    )
+    prepared = AutoExtendContext(
+        subscription=original,
+        period_days=30,
+        price_kopeks=10_000,
+        description='Продление',
+        tariff_id=5,
+    )
+    user = SimpleNamespace(
+        id=7,
+        telegram_id=777,
+        language='ru',
+        balance_kopeks=100_000,
+        promo_offer_discount_percent=0,
+        promo_offer_discount_source=None,
+        promo_offer_discount_expires_at=None,
+    )
+
+    monkeypatch.setattr(auto_mod, '_prepare_auto_extend_context', AsyncMock(return_value=prepared))
+    monkeypatch.setattr(auto_mod, 'subtract_user_balance', AsyncMock(return_value=True))
+    extend = AsyncMock()
+    monkeypatch.setattr(auto_mod, 'extend_subscription', extend)
+    refund = AsyncMock(return_value=True)
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    refund_user = SimpleNamespace(id=7)
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=refund_user)
+
+    if failure_stage == 'lock':
+        monkeypatch.setattr(
+            'app.database.crud.subscription.get_subscription_by_id_for_user_locked',
+            AsyncMock(side_effect=RuntimeError('database locked')),
+        )
+    else:
+        monkeypatch.setattr(
+            'app.database.crud.subscription.get_subscription_by_id_for_user_locked',
+            AsyncMock(return_value=original),
+        )
+        monkeypatch.setattr(
+            'app.database.crud.tariff.get_tariff_by_id',
+            AsyncMock(side_effect=RuntimeError('tariff read failed') if failure_stage == 'tariff' else None),
+        )
+        if failure_stage != 'tariff':
+            monkeypatch.setattr(
+                auto_mod,
+                '_resolve_extend_traffic_limit_gb',
+                AsyncMock(side_effect=RuntimeError('traffic lookup failed')),
+            )
+
+    result = await _auto_extend_subscription(
+        db,
+        user,
+        {'cart_mode': 'extend', 'checkout_id': 'abcdef1234567890', 'tariff_id': 5},
+    )
+
+    assert result is False
+    extend.assert_not_awaited()
+    refund.assert_awaited_once()
+    assert refund.await_args.args[1] is refund_user
+    assert refund.await_args.args[2] == 10_000
+
+
+async def test_auto_extend_still_refunds_when_rollback_fails(monkeypatch):
+    """A failing rollback must not skip the compensating refund attempt."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    original = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=5,
+        end_date=datetime.now(UTC) + timedelta(days=10),
+        is_trial=False,
+        status='active',
+    )
+    prepared = AutoExtendContext(
+        subscription=original,
+        period_days=30,
+        price_kopeks=10_000,
+        description='Продление',
+        tariff_id=5,
+    )
+    user = SimpleNamespace(
+        id=7,
+        telegram_id=777,
+        language='ru',
+        balance_kopeks=100_000,
+        promo_offer_discount_percent=0,
+        promo_offer_discount_source=None,
+        promo_offer_discount_expires_at=None,
+    )
+    monkeypatch.setattr(auto_mod, '_prepare_auto_extend_context', AsyncMock(return_value=prepared))
+    monkeypatch.setattr(auto_mod, 'subtract_user_balance', AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_id_for_user_locked',
+        AsyncMock(side_effect=RuntimeError('database locked')),
+    )
+    refund = AsyncMock(return_value=True)
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    refund_user = SimpleNamespace(id=7)
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=refund_user)
+    db.rollback = AsyncMock(side_effect=RuntimeError('rollback failed'))
+
+    result = await _auto_extend_subscription(
+        db,
+        user,
+        {'cart_mode': 'extend', 'checkout_id': 'abcdef1234567890', 'tariff_id': 5},
+    )
+
+    assert result is False
+    refund.assert_awaited_once()
+    assert refund.await_args.args[1] is refund_user
+
+
+async def test_auto_extend_does_not_refresh_after_commit_inside_extend(monkeypatch):
+    """The extension is committed explicitly, so no post-commit refresh can refund it."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    original = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=None,
+        end_date=datetime.now(UTC) + timedelta(days=10),
+        is_trial=False,
+        status='active',
+    )
+    prepared = AutoExtendContext(
+        subscription=original,
+        period_days=30,
+        price_kopeks=10_000,
+        description='Продление',
+    )
+    user = SimpleNamespace(
+        id=7,
+        telegram_id=777,
+        language='ru',
+        balance_kopeks=100_000,
+        promo_offer_discount_percent=0,
+        promo_offer_discount_source=None,
+        promo_offer_discount_expires_at=None,
+    )
+    monkeypatch.setattr(auto_mod, '_prepare_auto_extend_context', AsyncMock(return_value=prepared))
+    monkeypatch.setattr(auto_mod, 'subtract_user_balance', AsyncMock(return_value=True))
+    extend = AsyncMock(return_value=original)
+    monkeypatch.setattr(auto_mod, 'extend_subscription', extend)
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_id_for_user_locked',
+        AsyncMock(return_value=original),
+    )
+    refund = AsyncMock()
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    monkeypatch.setattr(auto_mod, '_delete_cart_for_subscription', AsyncMock())
+    monkeypatch.setattr(auto_mod, 'clear_subscription_checkout_draft', AsyncMock())
+    monkeypatch.setattr(auto_mod, '_notify_email_user_auto_purchase', AsyncMock())
+    monkeypatch.setattr(auto_mod, 'create_transaction', AsyncMock(return_value=SimpleNamespace(id=1)))
+    db = AsyncMock()
+
+    result = await _auto_extend_subscription(db, user, {'cart_mode': 'extend'})
+
+    assert result is True
+    assert extend.await_args.kwargs['commit'] is False
+    assert db.commit.await_count == 1
+    refund.assert_not_awaited()
+
+
+async def test_tariff_autopurchase_squad_failure_never_debits(monkeypatch):
+    """Список серверов падает ДО списания: баланс не трогаем."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+    from app.services.pricing_engine import pricing_engine
+
+    tariff = SimpleNamespace(
+        id=5,
+        name='Tariff',
+        is_active=True,
+        is_daily=False,
+        device_limit=1,
+        traffic_limit_gb=0,
+        allowed_squads=[],
+        period_prices={'30': 10000},
+    )
+    user = SimpleNamespace(id=1, telegram_id=101, email=None, language='ru', balance_kopeks=50_000)
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: True)
+    monkeypatch.setattr('app.database.crud.tariff.get_tariff_by_id', AsyncMock(return_value=tariff))
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_user_id',
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr('app.database.crud.user.lock_user_for_pricing', AsyncMock(return_value=user))
+    monkeypatch.setattr('app.utils.promo_offer.get_user_active_promo_discount_percent', lambda _user: 0)
+    monkeypatch.setattr(
+        pricing_engine,
+        'calculate_tariff_purchase_price',
+        AsyncMock(return_value=SimpleNamespace(final_total=10000, original_total=10000, promo_offer_discount=0)),
+    )
+    monkeypatch.setattr(
+        'app.database.crud.server_squad.get_all_server_squads',
+        AsyncMock(side_effect=RuntimeError('panel unavailable')),
+    )
+    debit = AsyncMock(return_value=True)
+    monkeypatch.setattr('app.database.crud.user.subtract_user_balance', debit)
+
+    result = await auto_mod._auto_purchase_tariff(
+        AsyncMock(),
+        user,
+        {'tariff_id': 5, 'period_days': 30, 'cart_mode': 'tariff_purchase', 'total_price': 10000},
+    )
+
+    assert result is False
+    debit.assert_not_awaited()
+
+
+async def test_daily_autopurchase_squad_failure_never_debits(monkeypatch):
+    """Суточный тариф: та же атомарность — серверы до списания."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    subscription = SimpleNamespace(
+        id=7,
+        user_id=1,
+        is_trial=False,
+        start_date=datetime.now(UTC) - timedelta(days=5),
+        end_date=datetime.now(UTC) + timedelta(days=20),
+        base_trial_end_date=None,
+        autopay_enabled=False,
+        traffic_limit_gb=10,
+        device_limit=2,
+        connected_squads=[],
+        tariff_id=5,
+    )
+    tariff = _daily_tariff()
+    tariff.allowed_squads = []
+    user = _daily_user()
+    db = _patch_daily_autopurchase(monkeypatch, subscription, tariff, user)
+    monkeypatch.setattr(
+        'app.database.crud.server_squad.get_all_server_squads',
+        AsyncMock(side_effect=RuntimeError('panel unavailable')),
+    )
+    from app.database.crud.user import subtract_user_balance
+
+    result = await auto_mod._auto_purchase_daily_tariff(
+        db,
+        user,
+        {'tariff_id': 5, 'subscription_id': 7, 'cart_mode': 'daily_tariff_purchase', 'total_price': 1000},
+    )
+
+    assert result is False
+    subtract_user_balance.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+def _patch_tariff_autopurchase(monkeypatch, *, subscription, tariff, user, create=None, extend=None):
+    from app.services import subscription_auto_purchase_service as auto_mod
+    from app.services.pricing_engine import pricing_engine
+
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: True)
+    monkeypatch.setattr('app.database.crud.tariff.get_tariff_by_id', AsyncMock(return_value=tariff))
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_user_id',
+        AsyncMock(return_value=subscription),
+    )
+    monkeypatch.setattr('app.database.crud.user.lock_user_for_pricing', AsyncMock(return_value=user))
+    monkeypatch.setattr('app.utils.promo_offer.get_user_active_promo_discount_percent', lambda _user: 0)
+    monkeypatch.setattr(
+        pricing_engine,
+        'calculate_tariff_purchase_price',
+        AsyncMock(return_value=SimpleNamespace(final_total=10000, original_total=10000, promo_offer_discount=0)),
+    )
+    monkeypatch.setattr('app.database.crud.user.subtract_user_balance', AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        'app.database.crud.subscription.create_paid_subscription',
+        create
+        or AsyncMock(
+            return_value=SimpleNamespace(
+                id=77,
+                user_id=user.id,
+                end_date=datetime.now(UTC) + timedelta(days=30),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        'app.database.crud.subscription.extend_subscription',
+        extend
+        or AsyncMock(
+            return_value=SimpleNamespace(
+                id=99,
+                user_id=user.id,
+                end_date=datetime.now(UTC) + timedelta(days=40),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        'app.database.crud.transaction.create_transaction',
+        AsyncMock(return_value=SimpleNamespace(id=1)),
+    )
+    monkeypatch.setattr(auto_mod, '_delete_cart_for_subscription', AsyncMock())
+    monkeypatch.setattr(auto_mod, 'clear_subscription_checkout_draft', AsyncMock())
+    monkeypatch.setattr(auto_mod, 'SubscriptionService', _DailySubscriptionService)
+    monkeypatch.setattr(
+        'app.services.subscription_renewal_service.with_admin_notification_service',
+        AsyncMock(),
+    )
+    monkeypatch.setattr(auto_mod, '_notify_email_user_auto_purchase', AsyncMock())
+    monkeypatch.setattr('app.cabinet.routes.websocket.notify_user_subscription_renewed', AsyncMock())
+    monkeypatch.setattr('app.cabinet.routes.websocket.notify_user_subscription_activated', AsyncMock())
+    return AsyncMock(spec=AsyncSession)
+
+
+def _tariff_purchase_fixture():
+    subscription = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=5,
+        is_trial=False,
+        status='active',
+        end_date=datetime.now(UTC) + timedelta(days=10),
+        device_limit=1,
+        traffic_limit_gb=0,
+    )
+    tariff = SimpleNamespace(
+        id=5,
+        name='Tariff',
+        is_active=True,
+        is_daily=False,
+        device_limit=1,
+        traffic_limit_gb=0,
+        allowed_squads=['squad'],
+        period_prices={'30': 10000},
+    )
+    user = SimpleNamespace(
+        id=7,
+        telegram_id=777,
+        email=None,
+        language='ru',
+        balance_kopeks=100_000,
+        promo_offer_discount_percent=0,
+        promo_offer_discount_source=None,
+        promo_offer_discount_expires_at=None,
+    )
+    return subscription, tariff, user
+
+
+async def test_tariff_autopurchase_refunds_after_failed_extension(monkeypatch):
+    """A DB error after the debit must refund through a fresh ORM user."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    subscription, tariff, user = _tariff_purchase_fixture()
+    extend = AsyncMock(side_effect=RuntimeError('db broke after debit'))
+    db = _patch_tariff_autopurchase(monkeypatch, subscription=subscription, tariff=tariff, user=user, extend=extend)
+    refund_user = SimpleNamespace(id=7)
+    db.get = AsyncMock(return_value=refund_user)
+    refund = AsyncMock()
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+
+    result = await auto_mod._auto_purchase_tariff(
+        db,
+        user,
+        {'tariff_id': 5, 'period_days': 30, 'cart_mode': 'tariff_purchase', 'total_price': 10000},
+    )
+
+    assert result is False
+    extend.assert_awaited_once()
+    assert extend.await_args.kwargs['commit'] is False
+    db.rollback.assert_awaited()
+    refund.assert_awaited_once()
+    assert refund.await_args.args[1] is refund_user
+    assert refund.await_args.args[2] == 10000
+
+
+async def test_tariff_autopurchase_failed_commit_refunds_and_creates_without_early_commit(monkeypatch):
+    """A failed explicit commit must refund; the row is not committed earlier."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    _, tariff, user = _tariff_purchase_fixture()
+    created = SimpleNamespace(id=77, user_id=7, end_date=datetime.now(UTC) + timedelta(days=30))
+    create = AsyncMock(return_value=created)
+    db = _patch_tariff_autopurchase(
+        monkeypatch,
+        subscription=None,
+        tariff=tariff,
+        user=user,
+        create=create,
+    )
+    db.commit = AsyncMock(side_effect=[RuntimeError('commit failed'), None])
+    refund_user = SimpleNamespace(id=7)
+    db.get = AsyncMock(return_value=refund_user)
+    refund = AsyncMock()
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+
+    result = await auto_mod._auto_purchase_tariff(
+        db,
+        user,
+        {'tariff_id': 5, 'period_days': 30, 'cart_mode': 'tariff_purchase', 'total_price': 10000},
+    )
+
+    assert result is False
+    assert create.await_args.kwargs['commit'] is False
+    refund.assert_awaited_once()
+    assert refund.await_args.args[1] is refund_user
+
+
+async def test_tariff_autopurchase_does_not_refund_after_committed_extension(monkeypatch):
+    """Cleanup/notification errors after the commit must never undo a paid renewal."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    subscription, tariff, user = _tariff_purchase_fixture()
+    extend = AsyncMock(return_value=SimpleNamespace(id=99, user_id=7, end_date=datetime.now(UTC) + timedelta(days=40)))
+    db = _patch_tariff_autopurchase(monkeypatch, subscription=subscription, tariff=tariff, user=user, extend=extend)
+    db.get = AsyncMock()
+    refund = AsyncMock()
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    monkeypatch.setattr(
+        auto_mod,
+        '_delete_cart_for_subscription',
+        AsyncMock(side_effect=RuntimeError('redis down')),
+    )
+
+    result = await auto_mod._auto_purchase_tariff(
+        db,
+        user,
+        {'tariff_id': 5, 'period_days': 30, 'cart_mode': 'tariff_purchase', 'total_price': 10000},
+    )
+
+    assert result is True
+    extend.assert_awaited_once()
+    refund.assert_not_awaited()
+
+
+async def test_daily_autopurchase_creates_new_row_in_one_transaction(monkeypatch):
+    """Daily create must not commit before the shared explicit commit."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    subscription = SimpleNamespace(
+        id=7,
+        user_id=1,
+        is_trial=False,
+        start_date=datetime.now(UTC) - timedelta(days=5),
+        end_date=datetime.now(UTC) + timedelta(days=20),
+        base_trial_end_date=None,
+        autopay_enabled=False,
+        traffic_limit_gb=10,
+        device_limit=2,
+        connected_squads=['squad'],
+        tariff_id=5,
+    )
+    tariff = _daily_tariff()
+    user = _daily_user()
+    db = _patch_daily_autopurchase(monkeypatch, subscription, tariff, user)
+    monkeypatch.setattr('app.database.crud.subscription.get_subscription_by_user_id', AsyncMock(return_value=None))
+    created = SimpleNamespace(
+        id=77,
+        user_id=1,
+        end_date=datetime.now(UTC) + timedelta(days=1),
+        last_daily_charge_at=None,
+        is_daily_paused=False,
+    )
+    create = AsyncMock(return_value=created)
+    monkeypatch.setattr('app.database.crud.subscription.create_paid_subscription', create)
+    db.commit = AsyncMock(side_effect=[RuntimeError('commit failed'), None])
+    refund_user = SimpleNamespace(id=1)
+    db.get = AsyncMock(return_value=refund_user)
+    refund = AsyncMock()
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+
+    result = await auto_mod._auto_purchase_daily_tariff(
+        db,
+        user,
+        {'tariff_id': 5, 'cart_mode': 'daily_tariff_purchase', 'total_price': 1000},
+    )
+
+    assert result is False
+    assert create.await_args.kwargs['commit'] is False
+    refund.assert_awaited_once()
+    assert refund.await_args.args[1] is refund_user
+
+
+async def test_auto_extend_failed_refund_quarantines_cart(monkeypatch):
+    """A failed refund must not leave the cart available for a second debit."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    original = SimpleNamespace(
+        id=99,
+        user_id=7,
+        tariff_id=None,
+        end_date=datetime.now(UTC) + timedelta(days=10),
+        is_trial=False,
+        status='active',
+    )
+    prepared = AutoExtendContext(
+        subscription=original,
+        period_days=30,
+        price_kopeks=10_000,
+        description='Продление',
+    )
+    user = SimpleNamespace(
+        id=7,
+        telegram_id=777,
+        language='ru',
+        balance_kopeks=100_000,
+        promo_offer_discount_percent=0,
+        promo_offer_discount_source=None,
+        promo_offer_discount_expires_at=None,
+    )
+    cart = {'cart_mode': 'extend', 'checkout_id': 'abcdef1234567890'}
+    monkeypatch.setattr(auto_mod, '_prepare_auto_extend_context', AsyncMock(return_value=prepared))
+    monkeypatch.setattr(auto_mod, 'subtract_user_balance', AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_id_for_user_locked',
+        AsyncMock(side_effect=RuntimeError('database locked')),
+    )
+    refund = AsyncMock(return_value=False)
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    delete_cart = AsyncMock()
+    monkeypatch.setattr(auto_mod, '_delete_cart_for_subscription', delete_cart)
+    monkeypatch.setattr(auto_mod, 'clear_subscription_checkout_draft', AsyncMock())
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=SimpleNamespace(id=7))
+
+    result = await _auto_extend_subscription(db, user, cart)
+
+    assert result is False
+    refund.assert_awaited_once()
+    # The unconfirmed refund blocks a retried debit by consuming this exact cart.
+    delete_cart.assert_awaited_once_with(user.id, cart)
+
+
+async def test_tariff_autopurchase_failed_refund_quarantines_cart(monkeypatch):
+    """The tariff path must check add_user_balance's False result."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    subscription, tariff, user = _tariff_purchase_fixture()
+    extend = AsyncMock(side_effect=RuntimeError('db broke after debit'))
+    db = _patch_tariff_autopurchase(monkeypatch, subscription=subscription, tariff=tariff, user=user, extend=extend)
+    db.get = AsyncMock(return_value=SimpleNamespace(id=7))
+    refund = AsyncMock(return_value=False)
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    delete_cart = AsyncMock()
+    monkeypatch.setattr(auto_mod, '_delete_cart_for_subscription', delete_cart)
+    cart = {'tariff_id': 5, 'period_days': 30, 'cart_mode': 'tariff_purchase', 'total_price': 10000}
+
+    result = await auto_mod._auto_purchase_tariff(db, user, cart)
+
+    assert result is False
+    refund.assert_awaited_once()
+    delete_cart.assert_awaited_once_with(user.id, cart)
+
+
+async def test_daily_autopurchase_failed_refund_quarantines_cart(monkeypatch):
+    """The daily path must not log a successful refund for a False result."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    subscription = SimpleNamespace(
+        id=7,
+        user_id=1,
+        is_trial=False,
+        start_date=datetime.now(UTC) - timedelta(days=5),
+        end_date=datetime.now(UTC) + timedelta(days=20),
+        base_trial_end_date=None,
+        autopay_enabled=False,
+        traffic_limit_gb=10,
+        device_limit=2,
+        connected_squads=['squad'],
+        tariff_id=5,
+    )
+    tariff = _daily_tariff()
+    user = _daily_user()
+    db = _patch_daily_autopurchase(monkeypatch, subscription, tariff, user)
+    monkeypatch.setattr(
+        'app.database.crud.subscription.get_subscription_by_user_id',
+        AsyncMock(return_value=subscription),
+    )
+    db.commit = AsyncMock(side_effect=RuntimeError('commit failed'))
+    db.get = AsyncMock(return_value=SimpleNamespace(id=1))
+    refund = AsyncMock(return_value=False)
+    monkeypatch.setattr('app.database.crud.user.add_user_balance', refund)
+    delete_cart = AsyncMock()
+    monkeypatch.setattr(auto_mod, '_delete_cart_for_subscription', delete_cart)
+    cart = {'tariff_id': 5, 'cart_mode': 'daily_tariff_purchase', 'total_price': 1000}
+
+    result = await auto_mod._auto_purchase_daily_tariff(db, user, cart)
+
+    assert result is False
+    refund.assert_awaited_once()
+    delete_cart.assert_awaited_once_with(user.id, cart)
+
+
+async def test_quarantine_logs_critical_when_cart_delete_returns_false(monkeypatch):
+    """A False delete result means retry protection is unconfirmed, not success."""
+    from app.services import subscription_auto_purchase_service as auto_mod
+
+    logger = MagicMock()
+    monkeypatch.setattr(auto_mod, 'logger', logger)
+    monkeypatch.setattr(
+        auto_mod,
+        'user_cart_service',
+        SimpleNamespace(delete_cart_version=AsyncMock(return_value=False)),
+    )
+    monkeypatch.setattr(auto_mod, 'clear_subscription_checkout_draft', AsyncMock(return_value=True))
+
+    await auto_mod._quarantine_cart_after_failed_refund(
+        7,
+        {'cart_mode': 'extend', 'checkout_id': 'abcdef1234567890'},
+        reason='Возврат: тест',
+        format_user_id='777',
+    )
+
+    logger.critical.assert_called_once()
+    assert 'вернуло False' in logger.critical.call_args.args[0]
+    assert logger.critical.call_args.kwargs['cart_removed'] is False

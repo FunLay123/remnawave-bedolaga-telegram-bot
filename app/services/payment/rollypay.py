@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
 from app.services.rollypay_service import rollypay_service
+from app.services.subscription_invoice import checkout_owns_result, invoice_metadata
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.payment_utils import payment_success_text
 from app.utils.user_utils import format_referrer_info
@@ -93,6 +94,7 @@ class RollyPayPaymentMixin:
             'language': language,
             'type': 'balance_topup',
         }
+        metadata = invoice_metadata(metadata)
 
         try:
             # Используем API для создания платежа
@@ -467,7 +469,12 @@ class RollyPayPaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки админ уведомления RollyPay', error=error)
 
-        if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
+        if (
+            getattr(self, 'bot', None)
+            and user.telegram_id
+            and settings.is_notifications_enabled()
+            and not await checkout_owns_result(user.id, metadata)
+        ):
             try:
                 keyboard = await self.build_topup_success_keyboard(user)
                 await self.bot.send_message(
@@ -483,10 +490,11 @@ class RollyPayPaymentMixin:
             except Exception as error:
                 logger.error('Ошибка отправки уведомления пользователю RollyPay', error=error)
 
+        credited_balance = user.balance_kopeks
         try:
-            from app.services.payment.common import send_cart_notification_after_topup
+            from app.services.payment.common import complete_topup_after_credit
 
-            await send_cart_notification_after_topup(user, payment.amount_kopeks, db, getattr(self, 'bot', None))
+            await complete_topup_after_credit(db, user, payment.amount_kopeks, getattr(self, 'bot', None), metadata)
         except Exception as error:
             logger.error(
                 'Ошибка при работе с сохраненной корзиной для пользователя',
@@ -497,7 +505,7 @@ class RollyPayPaymentMixin:
 
         metadata['balance_change'] = {
             'old_balance': old_balance,
-            'new_balance': user.balance_kopeks,
+            'new_balance': credited_balance,
             'credited_at': datetime.now(UTC).isoformat(),
         }
         metadata['balance_credited'] = True

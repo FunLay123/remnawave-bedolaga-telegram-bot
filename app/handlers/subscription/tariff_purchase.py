@@ -24,10 +24,23 @@ from app.database.crud.transaction import create_transaction, emit_transaction_s
 from app.database.crud.user import subtract_user_balance
 from app.database.database import AsyncSessionLocal
 from app.database.models import Subscription, Tariff, Transaction, TransactionType, User
-from app.keyboards.inline import discounted_period_button, pad_button_labels
+from app.keyboards.inline import discounted_period_button, get_back_keyboard, pad_button_labels
 from app.localization.texts import Texts, get_texts
 from app.services.admin_notification_service import AdminNotificationService
 from app.services.panel_sync import should_create_panel_account
+from app.services.subscription_invoice import (
+    begin_manual_checkout,
+    bind_buttons,
+    bound_checkout_was_replaced,
+    clear_checkout_state,
+    delete_manual_quote,
+    find_bound_checkout_token,
+    finish_manual_checkout,
+    load_manual_quote,
+    release_manual_checkout,
+    save_checkout,
+    save_manual_quote,
+)
 from app.services.subscription_service import SubscriptionService
 from app.services.tariff_switch_policy import remaining_days_for_switch, should_reset_used_traffic
 from app.services.user_cart_service import user_cart_service
@@ -47,6 +60,49 @@ logger = structlog.get_logger(__name__)
 PERIOD_BUTTON_ICON_ID = '5334829606220354437'
 # На экране продления выделяем только этот период: primary + иконка.
 PRIMARY_PERIOD_DAYS = 30
+
+
+async def _show_quote_unavailable(
+    callback: types.CallbackQuery,
+    db_user: User,
+    *,
+    back_callback: str | None = None,
+) -> None:
+    """Explain that the order could not be prepared, with a way back.
+
+    A confirmation without its immutable quote would render a button that the
+    handler deliberately rejects.  Showing that dead button looks like the bot
+    is broken; an explicit error plus navigation is honest and safe.
+    """
+    texts = get_texts(db_user.language)
+    if back_callback:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)]]
+        )
+    else:
+        markup = get_back_keyboard(db_user.language)
+    await callback.message.edit_text(
+        texts.t(
+            'CHECKOUT_PREPARE_ERROR',
+            '⚠️ Не удалось подготовить заказ к оплате. Попробуйте ещё раз через минуту.',
+        ),
+        reply_markup=markup,
+        parse_mode='HTML',
+    )
+    await callback.answer()
+
+
+async def _start_tariff_checkout(db_user: User, cart_data: dict, state) -> tuple[str | None, bool]:
+    """Create a bound tariff checkout unless the operator disabled the feature.
+
+    Returns ``(token, enabled)``.  ``(None, False)`` is a normal ordinary-topup
+    screen, not a storage failure; the callers keep their current insufficient
+    screen and just render an unbound keyboard.
+    """
+    if not settings.is_subscription_auto_checkout_enabled():
+        await clear_checkout_state(state, finish_input=True)
+        return None, False
+    return await save_checkout(db_user.id, cart_data), True
 
 
 async def _persist_failed_refund(
@@ -448,19 +504,27 @@ def get_tariff_confirm_keyboard(
     tariff_id: int,
     period: int,
     language: str,
+    quote_id: str | None = None,
 ) -> InlineKeyboardMarkup:
-    """Создает клавиатуру подтверждения покупки тарифа."""
+    """Создает клавиатуру подтверждения покупки тарифа.
+
+    A rendered confirmation is only chargeable through its immutable quote.
+    Without a quote no chargeable button is emitted at all: a legacy
+    ``tariff:period`` payload would be rejected as stale, i.e. a dead button.
+    """
     texts = get_texts(language)
-    buttons = [
-        [
-            InlineKeyboardButton(
-                text=texts.t('CONFIRM_PURCHASE_BUTTON', 'Подтвердить'),
-                callback_data=f'tariff_confirm:{tariff_id}:{period}',
-                style='primary',
-                icon_custom_emoji_id='5334552404736104314',
-            )
-        ],
-    ]
+    buttons: list[list[InlineKeyboardButton]] = []
+    if quote_id:
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('CONFIRM_PURCHASE_BUTTON', 'Подтвердить'),
+                    callback_data=f'tariff_confirm:{quote_id}',
+                    style='primary',
+                    icon_custom_emoji_id='5334552404736104314',
+                )
+            ]
+        )
     # Альтернатива оплате с баланса: оформление через СБП-автопродление
     # Platega (первое списание = подтверждение привязки в банке, дальше —
     # автосписания по каденсу тарифа).
@@ -504,12 +568,12 @@ def get_tariff_insufficient_balance_keyboard(
     """Клавиатура «Недостаточно средств» при покупке тарифа.
 
     Как на экране продления: одна primary-кнопка «Пополнить на N ₽» передаёт
-    сумму недостачи явно в callback ``topup_sum|<missing_kopeks>`` — корзина
-    больше не используется. Сумма уходит в callback только в пределах
+    сумму недостачи явно в callback ``topup_sum|<missing_kopeks>``.
+    Сумма уходит в callback только в пределах
     допустимого диапазона пополнения; иначе остаётся ``balance_topup`` (экран
-    выбора суммы), чтобы кнопка не упиралась в отказ обработчика. Автопокупка
-    после пополнения здесь не используется — пользователь возвращается в выбор
-    периода сам.
+    выбора суммы), чтобы кнопка не упиралась в отказ обработчика. Оплата
+    привязывается к сохранённому checkout-токену, поэтому после пополнения
+    бот сам оформляет именно подтверждённый тариф/период.
 
     СБП-оформление оставляем: привязке баланс не нужен (первое списание
     Platega = подтверждение в банке). Если оно выключено, клавиатура выглядит
@@ -552,7 +616,7 @@ def get_tariff_extend_insufficient_balance_keyboard(
     """Клавиатура «Недостаточно средств» при продлении тарифа.
 
     Одна primary-кнопка «Пополнить на N ₽» передаёт сумму недостачи явно в
-    callback ``topup_sum|<missing_kopeks>``: корзина больше не используется, а
+    callback ``topup_sum|<missing_kopeks>``:
     отдельные ``topup_amount|метод|сумма`` здесь не нужны. Сумма уходит в
     callback только в пределах допустимого диапазона пополнения; иначе остаётся
     ``balance_topup`` (экран выбора суммы), чтобы кнопка не упиралась в отказ
@@ -723,17 +787,24 @@ def get_daily_tariff_confirm_keyboard(
     tariff_id: int,
     language: str,
     back_callback: str = 'menu_buy',
+    quote_id: str | None = None,
 ) -> InlineKeyboardMarkup:
-    """Создает клавиатуру подтверждения покупки суточного тарифа."""
+    """Создает клавиатуру подтверждения покупки суточного тарифа.
+
+    Like the period confirmation, the chargeable button exists only when its
+    immutable quote was stored successfully; otherwise there is no dead button.
+    """
     texts = get_texts(language)
-    buttons = [
-        [
-            InlineKeyboardButton(
-                text=texts.t('TARIFF_PURCHASE_CONFIRM_BUTTON', '✅ Подтвердить покупку'),
-                callback_data=f'daily_tariff_confirm:{tariff_id}',
-            )
-        ],
-    ]
+    buttons: list[list[InlineKeyboardButton]] = []
+    if quote_id:
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=texts.t('TARIFF_PURCHASE_CONFIRM_BUTTON', '✅ Подтвердить покупку'),
+                    callback_data=f'daily_tariff_confirm:{quote_id}',
+                )
+            ]
+        )
     if settings.is_platega_recurrent_enabled():
         buttons.append(
             [
@@ -1013,11 +1084,19 @@ async def show_tariffs_list(
     state: FSMContext,
     *,
     back_callback: str = 'back_to_menu',
+    create_checkout: bool = True,
 ):
-    """Показывает список тарифов для покупки."""
+    """Показывает список тарифов для покупки.
+
+    ``create_checkout=False`` renders the same screens for a stale-button
+    replacement: no cart/quote is written and no FSM of another order is
+    cleared.  A single-tariff skip is kept so the user sees the tariff screen,
+    not a one-button list.
+    """
     texts = get_texts(db_user.language)
-    await state.clear()
-    await state.update_data(tariff_back_callback=back_callback)
+    if create_checkout:
+        await state.clear()
+        await state.update_data(tariff_back_callback=back_callback)
 
     # Получаем доступные тарифы
     promo_group_id = getattr(db_user, 'promo_group_id', None)
@@ -1057,6 +1136,7 @@ async def show_tariffs_list(
                 tariffs[0].id,
                 skip_selection=True,
                 back_callback=back_callback,
+                create_checkout=create_checkout,
             )
             return
 
@@ -1094,6 +1174,71 @@ async def show_tariffs_list(
     await callback.answer()
 
 
+STALE_NO_ORDER_TEXT = 'Заказ не создан. Чтобы оформить покупку заново, откройте тариф.'
+
+
+def _stale_restart_keyboard(tariff_id: int, back_callback: str, texts) -> InlineKeyboardMarkup:
+    """Navigation of the read-only tariff screen that created no order.
+
+    It carries no quote, no confirm and no +/- controls: those read the FSM,
+    which this screen deliberately does not initialise (an older flow's values
+    would be shown as if they belonged to this screen).
+    """
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text='Выбрать тариф',
+                    callback_data=f'tariff_select:{tariff_id}',
+                )
+            ],
+            [InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)],
+        ]
+    )
+
+
+async def show_tariff_period_screen(
+    callback: types.CallbackQuery,
+    db_user: User,
+    db: AsyncSession,
+    state: FSMContext,
+    tariff_id: int,
+    *,
+    create_checkout: bool = True,
+    back_callback: str = 'back_to_menu',
+) -> bool:
+    """Re-render the period screen of exactly one tariff.
+
+    Used to restore the screen of an expired order by the tariff id remembered
+    in its route.  Returns ``False`` when that screen cannot be shown (the
+    tariff is gone, inactive, restricted to other promo groups or already
+    purchased); the caller then falls back to the tariff list instead of
+    guessing another order.
+    """
+    promo_group_id = getattr(db_user, 'promo_group_id', None)
+    available_tariffs = await get_tariffs_for_user(db, promo_group_id)
+    tariff = next((item for item in available_tariffs if item.id == tariff_id), None)
+    if tariff is None:
+        return False
+    if settings.is_multi_tariff_enabled():
+        from app.database.crud.subscription import get_active_subscriptions_by_user_id
+
+        active_subs = await get_active_subscriptions_by_user_id(db, db_user.id)
+        if any(sub.tariff_id == tariff.id and not sub.is_trial for sub in active_subs):
+            return False
+    await _proceed_with_selected_tariff(
+        callback,
+        db_user,
+        db,
+        state,
+        tariff_id,
+        skip_selection=True,
+        back_callback=back_callback,
+        create_checkout=create_checkout,
+    )
+    return True
+
+
 async def _tariff_back_callback(state: FSMContext) -> str:
     """Куда ведёт «Назад» на экранах покупки тарифа.
 
@@ -1117,6 +1262,7 @@ async def _proceed_with_selected_tariff(
     *,
     skip_selection: bool = False,
     back_callback: str | None = None,
+    create_checkout: bool = True,
 ) -> None:
     """Переход к периоду/подтверждению выбранного тарифа (первая покупка).
 
@@ -1134,10 +1280,11 @@ async def _proceed_with_selected_tariff(
     if back_callback is None:
         back_callback = 'back_to_menu' if skip_selection else 'menu_buy'
     # Признаки нужны последующим перерисовкам в других хендлерах.
-    await state.update_data(
-        tariff_selection_skipped=skip_selection,
-        tariff_back_callback=back_callback,
-    )
+    if create_checkout:
+        await state.update_data(
+            tariff_selection_skipped=skip_selection,
+            tariff_back_callback=back_callback,
+        )
     tariff = await get_tariff_by_id(db, tariff_id)
 
     if not tariff or not tariff.is_active:
@@ -1181,6 +1328,8 @@ async def _proceed_with_selected_tariff(
         )
         user_balance = db_user.balance_kopeks or 0
         traffic = format_traffic(tariff.traffic_limit_gb)
+        if create_checkout:
+            await state.update_data(final_price=daily_price)
 
         if user_balance >= daily_price:
             confirmation_text = (
@@ -1205,10 +1354,27 @@ async def _proceed_with_selected_tariff(
                 )
                 + referral_carry_over_note
             )
+            if not create_checkout:
+                # Stale-button replacement: never mint a quote or an order just
+                # to redraw the screen.  A fresh tap on "Выбрать тариф" enters
+                # the normal flow and creates its own quote.
+                await callback.message.edit_text(
+                    f'📦 <b>{html.escape(tariff.name)}</b>\n'
+                    '🔄 Тип: <b>Суточный</b>\n'
+                    f'💰 Цена: {format_price_kopeks(daily_price)}/день{discount_text}\n'
+                    f'💳 Ваш баланс: {format_price_kopeks(user_balance)}\n\n' + STALE_NO_ORDER_TEXT,
+                    reply_markup=_stale_restart_keyboard(tariff_id, back_callback, texts),
+                    parse_mode='HTML',
+                )
+                return
+            quote_id = await _new_daily_quote(db_user, tariff_id=tariff_id, max_price_kopeks=daily_price)
+            if not quote_id:
+                await _show_quote_unavailable(callback, db_user, back_callback=back_callback)
+                return
             await callback.message.edit_text(
                 confirmation_text,
                 reply_markup=get_daily_tariff_confirm_keyboard(
-                    tariff_id, db_user.language, back_callback=back_callback
+                    tariff_id, db_user.language, back_callback=back_callback, quote_id=quote_id
                 ),
                 parse_mode='HTML',
             )
@@ -1228,6 +1394,7 @@ async def _proceed_with_selected_tariff(
                 'cart_mode': 'daily_tariff_purchase',
                 'tariff_id': tariff_id,
                 'is_daily': True,
+                'period_days': 1,
                 'daily_price_kopeks': daily_price,
                 'total_price': daily_price,
                 'user_id': db_user.id,
@@ -1240,8 +1407,21 @@ async def _proceed_with_selected_tariff(
                 'allowed_squads': tariff.allowed_squads or [],
                 'subscription_id': _daily_existing_sub.id if _daily_existing_sub else None,
             }
-            await user_cart_service.save_user_cart(db_user.id, cart_data)
+            token: str | None = None
+            if create_checkout:
+                token, checkout_enabled = await _start_tariff_checkout(db_user, cart_data, state)
+                if checkout_enabled and not token:
+                    await callback.message.edit_text(
+                        '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
+                        reply_markup=get_back_keyboard(db_user.language),
+                        parse_mode='HTML',
+                    )
+                    await callback.answer()
+                    return
 
+            daily_keyboard = get_daily_tariff_insufficient_balance_keyboard(
+                tariff_id, db_user.language, back_callback=back_callback
+            )
             await callback.message.edit_text(
                 texts.t(
                     'TARIFF_PURCHASE_DAILY_INSUFFICIENT',
@@ -1258,9 +1438,7 @@ async def _proceed_with_selected_tariff(
                     balance=format_price_kopeks(user_balance),
                     missing=format_price_kopeks(missing),
                 ),
-                reply_markup=get_daily_tariff_insufficient_balance_keyboard(
-                    tariff_id, db_user.language, back_callback=back_callback
-                ),
+                reply_markup=bind_buttons(daily_keyboard, token),
                 parse_mode='HTML',
             )
     else:
@@ -1278,14 +1456,15 @@ async def _proceed_with_selected_tariff(
             # Вычисляем скидку для начального периода
             group_pct, offer_pct, discount_percent = _get_user_period_discount(db_user, initial_days)
 
-            await state.update_data(
-                selected_tariff_id=tariff_id,
-                custom_days=initial_days,
-                custom_traffic_gb=initial_traffic,
-                period_discount_percent=discount_percent,
-                period_group_pct=group_pct,
-                period_offer_pct=offer_pct,
-            )
+            if create_checkout:
+                await state.update_data(
+                    selected_tariff_id=tariff_id,
+                    custom_days=initial_days,
+                    custom_traffic_gb=initial_traffic,
+                    period_discount_percent=discount_percent,
+                    period_group_pct=group_pct,
+                    period_offer_pct=offer_pct,
+                )
 
             preview_text = await format_custom_tariff_preview(
                 tariff=tariff,
@@ -1297,23 +1476,34 @@ async def _proceed_with_selected_tariff(
             )
             preview_text += referral_carry_over_note
 
-            await callback.message.edit_text(
-                preview_text,
-                reply_markup=get_custom_tariff_keyboard(
-                    tariff_id=tariff_id,
-                    language=db_user.language,
-                    days=initial_days,
-                    traffic_gb=initial_traffic,
-                    can_custom_days=can_custom_days,
-                    can_custom_traffic=can_custom_traffic,
-                    min_days=tariff.min_days,
-                    max_days=tariff.max_days,
-                    min_traffic=tariff.min_traffic_gb,
-                    max_traffic=tariff.max_traffic_gb,
-                    back_callback=back_callback,
-                ),
-                parse_mode='HTML',
-            )
+            if not create_checkout:
+                # Read-only replacement of a stale order.  Числа экрана здесь НЕ
+                # пишутся в FSM, поэтому интерактивный экран показывал бы один
+                # период, а подтверждение брало бы значение из чужого состояния.
+                # Показываем превью и один вход в настоящий поток.
+                await callback.message.edit_text(
+                    preview_text + '\n\n' + STALE_NO_ORDER_TEXT,
+                    reply_markup=_stale_restart_keyboard(tariff_id, back_callback, texts),
+                    parse_mode='HTML',
+                )
+            else:
+                await callback.message.edit_text(
+                    preview_text,
+                    reply_markup=get_custom_tariff_keyboard(
+                        tariff_id=tariff_id,
+                        language=db_user.language,
+                        days=initial_days,
+                        traffic_gb=initial_traffic,
+                        can_custom_days=can_custom_days,
+                        can_custom_traffic=can_custom_traffic,
+                        min_days=tariff.min_days,
+                        max_days=tariff.max_days,
+                        min_traffic=tariff.min_traffic_gb,
+                        max_traffic=tariff.max_traffic_gb,
+                        back_callback=back_callback,
+                    ),
+                    parse_mode='HTML',
+                )
         elif can_custom_traffic:
             # Только кастомный трафик - сначала выбираем период из period_prices
             # Показываем обычный выбор периода, трафик будет на следующем шаге
@@ -1339,10 +1529,11 @@ async def _proceed_with_selected_tariff(
                 parse_mode='HTML',
             )
 
-    await state.update_data(
-        selected_tariff_id=tariff_id,
-        referral_carry_over_note=referral_carry_over_note,
-    )
+    if create_checkout:
+        await state.update_data(
+            selected_tariff_id=tariff_id,
+            referral_carry_over_note=referral_carry_over_note,
+        )
     await callback.answer()
 
 
@@ -1933,15 +2124,25 @@ async def select_tariff_period(
                 discount=discount_text,
                 period=format_period(period),
                 new_date=new_end_text,
-                total=texts.format_price(final_price),
-                balance=texts.format_price(user_balance),
-                after=texts.format_price(user_balance - final_price),
+                total=texts.format_price(final_price, round_kopeks=False),
+                balance=texts.format_price(user_balance, round_kopeks=False),
+                after=texts.format_price(user_balance - final_price, round_kopeks=False),
             )
             + referral_carry_over_note
         )
+        quote_id = await _new_tariff_purchase_quote(
+            db_user,
+            tariff_id=tariff_id,
+            period=period,
+            existing_subscription_id=_existing_sub.id if _existing_sub else None,
+            max_price_kopeks=final_price,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user)
+            return
         await callback.message.edit_text(
             confirmation_text,
-            reply_markup=get_tariff_confirm_keyboard(tariff_id, period, db_user.language),
+            reply_markup=get_tariff_confirm_keyboard(tariff_id, period, db_user.language, quote_id=quote_id),
             parse_mode='HTML',
         )
     else:
@@ -1965,7 +2166,15 @@ async def select_tariff_period(
             'discount_percent': discount_percent,
             'subscription_id': _existing_sub.id if _existing_sub else None,
         }
-        await user_cart_service.save_user_cart(db_user.id, cart_data)
+        token, checkout_enabled = await _start_tariff_checkout(db_user, cart_data, state)
+        if checkout_enabled and not token:
+            await callback.message.edit_text(
+                '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
+                reply_markup=get_back_keyboard(db_user.language),
+                parse_mode='HTML',
+            )
+            await callback.answer()
+            return
 
         await callback.message.edit_text(
             texts.t(
@@ -1979,8 +2188,9 @@ async def select_tariff_period(
                 balance=format_price_kopeks(user_balance),
                 missing=format_price_kopeks(missing),
             ),
-            reply_markup=get_tariff_insufficient_balance_keyboard(
-                tariff_id, period, db_user.language, missing_kopeks=missing
+            reply_markup=bind_buttons(
+                get_tariff_insufficient_balance_keyboard(tariff_id, period, db_user.language, missing_kopeks=missing),
+                token,
             ),
             parse_mode='HTML',
         )
@@ -2006,6 +2216,114 @@ async def select_tariff_period(
     await callback.answer()
 
 
+async def _read_state_data(state: FSMContext | None) -> dict:
+    """Read FSM data without breaking callers that pass a plain mock."""
+    if not state:
+        return {}
+    try:
+        data = state.get_data()
+    except Exception:
+        return {}
+    try:
+        result = await data
+    except TypeError:
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+STALE_CONFIRMATION_TEXT = '⚠️ Подтверждение устарело. Откройте заказ заново — старая кнопка больше не оплачивает.'
+
+
+def _is_quote_callback(parts: list[str]) -> bool:
+    """A quote callback carries exactly one opaque id, never order fields."""
+    return len(parts) == 2 and bool(parts[1])
+
+
+async def _new_tariff_purchase_quote(
+    db_user: User,
+    *,
+    tariff_id: int,
+    period: int,
+    existing_subscription_id: int | None,
+    max_price_kopeks: int,
+    bound_token: str | None = None,
+    discover_bound_token: bool = True,
+) -> str | None:
+    if bound_token is None and discover_bound_token:
+        bound_token = await find_bound_checkout_token(
+            db_user.id,
+            subscription_id=existing_subscription_id,
+            match_without_subscription=existing_subscription_id is None,
+            tariff_id=tariff_id,
+            period_days=period,
+            cart_modes={'tariff_purchase', 'extend'},
+        )
+    return await save_manual_quote(
+        db_user.id,
+        'tariff_purchase',
+        tariff_id=tariff_id,
+        period_days=period,
+        subscription_id=existing_subscription_id,
+        match_without_subscription=existing_subscription_id is None,
+        max_price_kopeks=max_price_kopeks,
+        bound_checkout_token=bound_token,
+    )
+
+
+async def _new_daily_quote(
+    db_user: User,
+    *,
+    tariff_id: int,
+    max_price_kopeks: int,
+    bound_token: str | None = None,
+    discover_bound_token: bool = True,
+) -> str | None:
+    if bound_token is None and discover_bound_token:
+        bound_token = await find_bound_checkout_token(
+            db_user.id,
+            tariff_id=tariff_id,
+            period_days=1,
+            cart_modes={'daily_tariff_purchase', 'daily'},
+        )
+    return await save_manual_quote(
+        db_user.id,
+        'daily_tariff_purchase',
+        tariff_id=tariff_id,
+        period_days=1,
+        max_price_kopeks=max_price_kopeks,
+        bound_checkout_token=bound_token,
+    )
+
+
+async def _new_tariff_extend_quote(
+    db_user: User,
+    *,
+    subscription_id: int,
+    tariff_id: int,
+    period: int,
+    max_price_kopeks: int,
+    bound_token: str | None = None,
+    discover_bound_token: bool = True,
+) -> str | None:
+    if bound_token is None and discover_bound_token:
+        bound_token = await find_bound_checkout_token(
+            db_user.id,
+            subscription_id=subscription_id,
+            tariff_id=tariff_id,
+            period_days=period,
+            cart_modes={'extend'},
+        )
+    return await save_manual_quote(
+        db_user.id,
+        'tariff_extend',
+        tariff_id=tariff_id,
+        period_days=period,
+        subscription_id=subscription_id,
+        max_price_kopeks=max_price_kopeks,
+        bound_checkout_token=bound_token,
+    )
+
+
 @error_handler
 async def confirm_tariff_purchase(
     callback: types.CallbackQuery,
@@ -2016,8 +2334,21 @@ async def confirm_tariff_purchase(
     """Подтверждает покупку тарифа и создает подписку."""
     texts = get_texts(db_user.language)
     parts = callback.data.split(':')
-    tariff_id = int(parts[1])
-    period = int(parts[2])
+    if not _is_quote_callback(parts):
+        # Older buttons carry no price/identity.  They must never authorize a
+        # debit, even if the FSM still happens to contain a plausible price.
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    quote_id = parts[1]
+    quote = await load_manual_quote(db_user.id, quote_id)
+    if not quote or quote.get('action') != 'tariff_purchase':
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    tariff_id = quote.get('tariff_id')
+    period = quote.get('period_days')
+    if not tariff_id or not period:
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
 
     tariff = await get_tariff_by_id(db, tariff_id)
     if not tariff or not tariff.is_active:
@@ -2050,31 +2381,42 @@ async def confirm_tariff_purchase(
     # We fall back to the tariff-level lookup only if FSM has no
     # pinned ID (old session / direct deep-link / state lost) so
     # legacy flows continue to work.
+    _quoted_sub_id = quote.get('subscription_id')
+    _quoted_sub_id = int(_quoted_sub_id) if _quoted_sub_id else None
+
     if settings.is_multi_tariff_enabled():
         from app.database.crud.subscription import get_subscription_by_user_and_tariff
 
-        _state_data = await state.get_data() if state else {}
-        _pinned_sub_id = _state_data.get('target_subscription_id')
-
         existing_sub = None
-        if _pinned_sub_id:
-            existing_sub = await get_subscription_by_id_for_user(db, int(_pinned_sub_id), db_user.id)
-            # Defence: if admin/user switched tariff between preview
-            # and confirm, the pinned sub may no longer match —
-            # ignore it and fall back to fresh tariff lookup.
-            if existing_sub and existing_sub.tariff_id != tariff_id:
+        if _quoted_sub_id:
+            existing_sub = await get_subscription_by_id_for_user(db, _quoted_sub_id, db_user.id)
+            # The quote pinned a concrete subscription.  If it disappeared or
+            # its tariff changed, the target of this button no longer exists:
+            # require a fresh confirmation instead of repointing the debit.
+            if existing_sub is None or existing_sub.tariff_id != tariff_id:
                 logger.warning(
-                    'FSM-pinned subscription tariff diverged from confirm tariff; falling back',
-                    pinned_sub_id=_pinned_sub_id,
-                    pinned_tariff_id=existing_sub.tariff_id,
+                    'Pinned quote subscription is gone or changed tariff; stale confirmation',
+                    pinned_sub_id=_quoted_sub_id,
+                    pinned_tariff_id=getattr(existing_sub, 'tariff_id', None),
                     confirm_tariff_id=tariff_id,
                     user_id=db_user.id,
                 )
-                existing_sub = None
-        if existing_sub is None:
+                await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+                return
+        else:
             existing_sub = await get_subscription_by_user_and_tariff(db, db_user.id, tariff_id)
     else:
         existing_sub = await get_subscription_by_user_id(db, db_user.id)
+
+    if _quoted_sub_id:
+        if existing_sub is None or existing_sub.id != _quoted_sub_id:
+            await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+            return
+    elif quote.get('match_without_subscription') and existing_sub is not None:
+        # The screen promised a new subscription; an active one appeared
+        # afterwards, so this button must no longer create/extend silently.
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
 
     device_limit = None
     if existing_sub and existing_sub.tariff_id == tariff.id:
@@ -2088,11 +2430,92 @@ async def confirm_tariff_purchase(
     )
     final_price = result.final_total
 
-    # Проверяем баланс (user already locked, balance is fresh)
+    # Never debit more than the user saw on the confirmation screen.  If the
+    # price grew between preview and confirm, show the current price and ask
+    # for a fresh confirmation (the same button, now with the real total).
     user_balance = db_user.balance_kopeks or 0
+    confirmed_price = quote.get('max_price_kopeks')
+    try:
+        confirmed_price = int(confirmed_price) if confirmed_price is not None else None
+    except (TypeError, ValueError):
+        confirmed_price = None
+    if confirmed_price is not None and final_price > confirmed_price:
+        await state.update_data(final_price=final_price)
+        original_price = result.original_total
+        total_discount = result.promo_group_discount + result.promo_offer_discount
+        discount_percent = (
+            round((1 - final_price / original_price) * 100) if original_price > 0 and total_discount > 0 else 0
+        )
+        now = datetime.now(UTC)
+        new_end_date = _referral_conversion_end_date(existing_sub, period, now)
+        if new_end_date is None:
+            new_end_date = now + timedelta(days=period)
+        new_end_text = format_local_datetime(new_end_date, '%d.%m.%Y', na_placeholder='—')
+        discount_text = ''
+        if discount_percent > 0:
+            discount_text = texts.t(
+                'TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})'
+            ).format(percent=discount_percent, amount=format_price_kopeks(total_discount))
+        confirmation_text = texts.t(
+            'TARIFF_PURCHASE_CONFIRM',
+            '<tg-emoji emoji-id="5269616102698163129">📋</tg-emoji> <b>Подтверждение</b>\n\n'
+            '<tg-emoji emoji-id="5335020345717973061">💠</tg-emoji> +{period} (До {new_date})\n'
+            '<tg-emoji emoji-id="5449444442056441600">📊</tg-emoji> {total}\n'
+            '        Баланс {balance} → {after}',
+        ).format(
+            name=html.escape(tariff.name),
+            traffic=format_traffic(tariff.traffic_limit_gb),
+            devices=device_limit if device_limit is not None else tariff.device_limit,
+            discount=discount_text,
+            period=format_period(period),
+            new_date=new_end_text,
+            total=texts.format_price(final_price, round_kopeks=False),
+            balance=texts.format_price(user_balance, round_kopeks=False),
+            after=texts.format_price(user_balance - final_price, round_kopeks=False),
+        )
+        quote_id = await _new_tariff_purchase_quote(
+            db_user,
+            tariff_id=tariff_id,
+            period=period,
+            existing_subscription_id=existing_sub.id if existing_sub else None,
+            max_price_kopeks=final_price,
+            bound_token=quote.get('bound_checkout_token'),
+            discover_bound_token=False,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user)
+            return
+        await callback.message.edit_text(
+            confirmation_text,
+            reply_markup=get_tariff_confirm_keyboard(tariff_id, period, db_user.language, quote_id=quote_id),
+            parse_mode='HTML',
+        )
+        try:
+            await callback.answer('Цена изменилась — подтвердите новую стоимость')
+        except Exception:
+            pass
+        return
+
+    # Проверяем баланс (user already locked, balance is fresh)
     if final_price > 0 and user_balance < final_price:
         await callback.answer(
             texts.t('MINIAPP_PURCHASE_STATUS_INSUFFICIENT', 'Недостаточно средств на балансе'), show_alert=True
+        )
+        return
+
+    # The immutable quote supplies the bound provider checkout captured when
+    # the button was rendered.  A cart created *after* rendering must never be
+    # adopted by this click: that would let an old button consume a newer order.
+    bound_token = quote.get('bound_checkout_token')
+    if await bound_checkout_was_replaced(db_user.id, bound_token):
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    claim_token = bound_token or quote_id
+    manual_token, checkout_busy = await begin_manual_checkout(db_user.id, claim_token)
+    if checkout_busy:
+        await callback.answer(
+            '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата.',
+            show_alert=True,
         )
         return
 
@@ -2117,7 +2540,9 @@ async def confirm_tariff_purchase(
             commit=False,
         )
         if not success:
+            user_id = db_user.id
             await db.rollback()
+            await release_manual_checkout(user_id, manual_token)
             try:
                 await callback.message.edit_text(texts.t('TARIFF_PURCHASE_CHARGE_ERROR', '❌ Ошибка списания баланса'))
             except Exception:
@@ -2161,7 +2586,9 @@ async def confirm_tariff_purchase(
                 active_count = len([s for s in _alive_subs if not s.is_trial])
                 if active_count >= settings.get_max_active_subscriptions():
                     # Списание ещё не закоммичено — просто откатываем его.
+                    user_id = db_user.id
                     await db.rollback()
+                    await release_manual_checkout(user_id, manual_token)
                     try:
                         await callback.message.edit_text(
                             texts.t('TARIFF_PURCHASE_MAX_SUBSCRIPTIONS', '❌ Максимум подписок: {max}').format(
@@ -2226,8 +2653,10 @@ async def confirm_tariff_purchase(
         await db.commit()
     except IntegrityError as e:
         # Partial unique index violation: user already has active subscription for this tariff
-        logger.warning('Тариф уже активен у пользователя', tariff_id=tariff_id, user_id=db_user.id, error=e)
+        user_id = db_user.id
+        logger.warning('Тариф уже активен у пользователя', tariff_id=tariff_id, user_id=user_id, error=e)
         await db.rollback()
+        await release_manual_checkout(user_id, manual_token)
         try:
             await callback.message.edit_text(
                 texts.t('TARIFF_PURCHASE_ALREADY_ACTIVE_SUB', '❌ У вас уже есть активная подписка на этот тариф')
@@ -2236,11 +2665,13 @@ async def confirm_tariff_purchase(
             pass
         return
     except Exception as e:
+        user_id = db_user.id
         logger.error('Ошибка создания/продления подписки при покупке тарифа', error=e, exc_info=True)
         try:
             await db.rollback()
         except Exception:
             pass
+        await release_manual_checkout(user_id, manual_token)
         try:
             await callback.message.edit_text(
                 texts.t('TARIFF_PURCHASE_ERROR', '❌ Произошла ошибка при оформлении подписки')
@@ -2250,25 +2681,37 @@ async def confirm_tariff_purchase(
         return
 
     # ── Побочные эффекты только после успешного коммита покупки ──
-    await _emit_purchase_transaction_side_effects(
-        transaction,
-        amount_kopeks=final_price,
-        user_id=db_user.id,
-        description=f'Покупка тарифа {tariff.name} на {period} дней',
-    )
+    # Best-effort: ни один хук не должен скрывать уже оплаченный заказ от
+    # finish_manual_checkout (claim остался бы заблокированным до TTL).
+    try:
+        await _emit_purchase_transaction_side_effects(
+            transaction,
+            amount_kopeks=final_price,
+            user_id=db_user.id,
+            description=f'Покупка тарифа {tariff.name} на {period} дней',
+        )
+    except Exception as e:
+        logger.error('Ошибка побочных эффектов транзакции', error=e, exc_info=True)
 
     # Продление существующей подписки (или конверсия триала на месте) раньше
     # сдвигало автосписание Lava внутри extend_subscription(commit=True).
     # Теперь коммит делает вызывающий, поэтому сдвигаем здесь — уже после него.
     if existing_subscription is not None or getattr(subscription, '_converted_from_trial', False):
-        await _shift_lava_next_charge_after_purchase(db, subscription.id, period)
+        try:
+            await _shift_lava_next_charge_after_purchase(db, subscription.id, period)
+        except Exception as e:
+            logger.error('Ошибка сдвига автосписания Lava', error=e, exc_info=True)
 
     # Обновляем пользователя в Remnawave
     # При покупке тарифа ВСЕГДА сбрасываем трафик в панели
     # In multi-tariff mode, each subscription has its own panel user.
     # A new subscription has no remnawave_id yet, so always CREATE.
     # In single-tariff mode, reuse the user-level panel id if available.
-    _should_create = await should_create_panel_account(db, subscription, db_user)
+    try:
+        _should_create = await should_create_panel_account(db, subscription, db_user)
+    except Exception as e:
+        logger.error('Ошибка определения режима синка Remnawave', error=e, exc_info=True)
+        _should_create = True
     try:
         subscription_service = SubscriptionService()
         if _should_create:
@@ -2303,14 +2746,17 @@ async def confirm_tariff_purchase(
 
     from app.services.referral_purchase_service import register_first_purchase_after_purchase
 
-    await register_first_purchase_after_purchase(
-        referee_id=db_user.id,
-        subscription_id=subscription.id,
-        duration_days=period,
-        paid_amount_kopeks=final_price,
-        source='bot_tariff_purchase',
-        bot=callback.bot,
-    )
+    try:
+        await register_first_purchase_after_purchase(
+            referee_id=db_user.id,
+            subscription_id=subscription.id,
+            duration_days=period,
+            paid_amount_kopeks=final_price,
+            source='bot_tariff_purchase',
+            bot=callback.bot,
+        )
+    except Exception as e:
+        logger.error('Ошибка регистрации первой покупки', error=e, exc_info=True)
 
     # Отправляем уведомление админу
     try:
@@ -2330,16 +2776,10 @@ async def confirm_tariff_purchase(
     except Exception as e:
         logger.error('Ошибка отправки уведомления админу', error=e)
 
-    # Очищаем корзину после успешной покупки (per-subscription в multi-tariff)
-    try:
-        _cart_sub_id = getattr(subscription, 'id', None) if subscription else None
-        if _cart_sub_id and settings.is_multi_tariff_enabled():
-            await user_cart_service.delete_subscription_cart(db_user.id, _cart_sub_id)
-        else:
-            await user_cart_service.delete_user_cart(db_user.id)
-        logger.info('Корзина очищена после покупки тарифа для пользователя', telegram_id=db_user.telegram_id)
-    except Exception as e:
-        logger.error('Ошибка очистки корзины', error=e)
+    # Consume exactly the claimed order version.  A newer/unrelated cart must
+    # survive this purchase untouched (never delete by user/tariff key).
+    await finish_manual_checkout(db_user.id, manual_token)
+    await delete_manual_quote(db_user.id, quote_id)
 
     await state.clear()
 
@@ -2361,8 +2801,20 @@ async def confirm_daily_tariff_purchase(
 ):
     """Подтверждает покупку суточного тарифа."""
     texts = get_texts(db_user.language)
+    parts = callback.data.split(':')
+    if not _is_quote_callback(parts):
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    quote_id = parts[1]
+    quote = await load_manual_quote(db_user.id, quote_id)
+    if not quote or quote.get('action') != 'daily_tariff_purchase':
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    tariff_id = quote.get('tariff_id')
+    if not tariff_id:
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
 
-    tariff_id = int(callback.data.split(':')[1])
     tariff = await get_tariff_by_id(db, tariff_id)
 
     if not tariff or not tariff.is_active:
@@ -2396,11 +2848,95 @@ async def confirm_daily_tariff_purchase(
     final_daily_price = pricing_result.final_total
     consume_promo = pricing_result.breakdown.get('offer_discount_pct', 0) > 0
 
+    confirmed_price = quote.get('max_price_kopeks')
+    try:
+        confirmed_price = int(confirmed_price) if confirmed_price is not None else None
+    except (TypeError, ValueError):
+        confirmed_price = None
+    if confirmed_price is not None and final_daily_price > confirmed_price:
+        await state.update_data(final_price=final_daily_price)
+        user_balance = db_user.balance_kopeks or 0
+        quote_id = await _new_daily_quote(
+            db_user,
+            tariff_id=tariff_id,
+            max_price_kopeks=final_daily_price,
+            bound_token=quote.get('bound_checkout_token'),
+            discover_bound_token=False,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user)
+            return
+        await callback.message.edit_text(
+            texts.t(
+                'TARIFF_PURCHASE_DAILY_CONFIRM',
+                '✅ <b>Подтверждение покупки</b>\n\n'
+                '📦 Тариф: <b>{name}</b>\n'
+                '📊 Трафик: {traffic}\n'
+                '📱 Устройств: {devices}\n'
+                '🔄 Тип: <b>Суточный</b>\n\n'
+                '💰 <b>Цена: {price}/день</b>{discount}\n\n'
+                '💳 Ваш баланс: {balance}\n\n'
+                'ℹ️ Средства будут списываться автоматически раз в сутки.\n'
+                'Вы можете приостановить подписку в любой момент.',
+            ).format(
+                name=html.escape(tariff.name),
+                traffic=format_traffic(tariff.traffic_limit_gb),
+                devices=tariff.device_limit,
+                price=format_price_kopeks(final_daily_price),
+                discount='',
+                balance=format_price_kopeks(user_balance),
+            ),
+            reply_markup=get_daily_tariff_confirm_keyboard(
+                tariff_id,
+                db_user.language,
+                quote_id=quote_id,
+            ),
+            parse_mode='HTML',
+        )
+        try:
+            await callback.answer('Цена изменилась — подтвердите новую стоимость')
+        except Exception:
+            pass
+        return
+
     # Проверяем баланс (user already locked, balance is fresh)
     user_balance = db_user.balance_kopeks or 0
     if final_daily_price > 0 and user_balance < final_daily_price:
         await callback.answer(
             texts.t('MINIAPP_PURCHASE_STATUS_INSUFFICIENT', 'Недостаточно средств на балансе'), show_alert=True
+        )
+        return
+
+    # Resolve squads before the debit: a failure here must not leave the user
+    # charged without a subscription.
+    squads = tariff.allowed_squads or []
+    if not squads:
+        from app.database.crud.server_squad import get_all_server_squads
+
+        try:
+            all_servers, _ = await get_all_server_squads(db, available_only=True)
+        except Exception as error:
+            logger.error('Ошибка получения списка серверов при покупке суточного тарифа', error=error, exc_info=True)
+            await callback.answer(
+                texts.t('TARIFF_PURCHASE_ERROR', '❌ Произошла ошибка при оформлении подписки'),
+                show_alert=True,
+            )
+            return
+        squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
+
+    # The quote carries the provider checkout captured at render time.  Do not
+    # search the live carts here: a cart created after the screen was rendered
+    # belongs to a newer order and must survive this older click untouched.
+    bound_token = quote.get('bound_checkout_token')
+    if await bound_checkout_was_replaced(db_user.id, bound_token):
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    claim_token = bound_token or quote_id
+    manual_token, checkout_busy = await begin_manual_checkout(db_user.id, claim_token)
+    if checkout_busy:
+        await callback.answer(
+            '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата.',
+            show_alert=True,
         )
         return
 
@@ -2410,6 +2946,11 @@ async def confirm_daily_tariff_purchase(
         await callback.answer()
     except Exception:
         pass
+
+    # Capture the identity before the debit.  After a failed flush/commit the
+    # ORM instance may be expired and even reading ``db_user.id`` can raise
+    # before compensation gets a chance to run.
+    user_id = db_user.id
 
     try:
         # Списываем первый день сразу
@@ -2422,6 +2963,7 @@ async def confirm_daily_tariff_purchase(
             mark_as_paid_subscription=True,
         )
         if not success:
+            await release_manual_checkout(user_id, manual_token)
             try:
                 await callback.message.edit_text(texts.t('TARIFF_PURCHASE_CHARGE_ERROR', '❌ Ошибка списания баланса'))
             except Exception:
@@ -2435,24 +2977,16 @@ async def confirm_daily_tariff_purchase(
             pass
         return
 
-    # Получаем список серверов из тарифа
-    squads = tariff.allowed_squads or []
-
-    # Если allowed_squads пустой - значит "все серверы", получаем их
-    if not squads:
-        from app.database.crud.server_squad import get_all_server_squads
-
-        all_servers, _ = await get_all_server_squads(db, available_only=True)
-        squads = [s.squad_uuid for s in all_servers if s.squad_uuid]
-
-    # Проверяем есть ли уже подписка
-    if settings.is_multi_tariff_enabled():
-        active_subs = await get_active_subscriptions_by_user_id(db, db_user.id)
-        existing_subscription = next((s for s in active_subs if s.tariff_id == tariff.id), None)
-    else:
-        existing_subscription = await get_subscription_by_user_id(db, db_user.id)
-
+    # Everything from the subscription lookup down to the single subscription
+    # commit is compensated: a read/prepare failure after the already committed
+    # debit must return the money instead of leaving the user charged.
     try:
+        if settings.is_multi_tariff_enabled():
+            active_subs = await get_active_subscriptions_by_user_id(db, user_id)
+            existing_subscription = next((s for s in active_subs if s.tariff_id == tariff.id), None)
+        else:
+            existing_subscription = await get_subscription_by_user_id(db, user_id)
+
         if existing_subscription:
             # Обновляем существующую подписку на суточный тариф
             # Сбрасываем лимит устройств на базу нового тарифа (докупленные не переносятся)
@@ -2492,35 +3026,42 @@ async def confirm_daily_tariff_purchase(
 
             await refresh_premium_states_for_tariff(db, existing_subscription, tariff)
 
-            await db.commit()
-            await db.refresh(existing_subscription)
             subscription = existing_subscription
+            await db.commit()
         else:
             # Создаем новую подписку на 1 день
             subscription = await create_paid_subscription(
                 db=db,
-                user_id=db_user.id,
+                user_id=user_id,
                 duration_days=1,
                 traffic_limit_gb=tariff.traffic_limit_gb,
                 device_limit=tariff.device_limit,
                 connected_squads=squads,
                 tariff_id=tariff.id,
+                commit=False,
             )
             # Устанавливаем время последнего списания
             subscription.last_daily_charge_at = datetime.now(UTC)
             subscription.is_daily_paused = False
             await db.commit()
-            await db.refresh(subscription)
     except Exception as e:
         logger.error('Ошибка создания/продления подписки при покупке суточного тарифа', error=e, exc_info=True)
         await db.rollback()
-        # Compensating refund: balance was already committed by subtract_user_balance
+        # Compensating refund: balance was already committed by subtract_user_balance.
+        # Re-select the user after rollback: expired attributes would otherwise
+        # lazy-load synchronously and raise MissingGreenlet.  ``user_id`` was
+        # captured before the debit, so this error path never touches an expired
+        # ORM instance.
+        refund_ok = False
         try:
             from app.database.crud.user import add_user_balance
 
+            refund_user = await db.get(User, user_id)
+            if refund_user is None:
+                raise RuntimeError(f'user {user_id} not found for refund')
             refund_success = await add_user_balance(
                 db,
-                db_user,
+                refund_user,
                 final_daily_price,
                 'Возврат: ошибка покупки суточного тарифа',
                 create_transaction=True,
@@ -2528,27 +3069,56 @@ async def confirm_daily_tariff_purchase(
                 commit=False,
             )
             if not refund_success:
-                await _persist_failed_refund(
-                    user_id=db_user.id,
-                    amount_kopeks=final_daily_price,
-                    reason='Возврат: ошибка покупки суточного тарифа',
-                    error=Exception('add_user_balance returned False'),
-                )
+                raise RuntimeError('add_user_balance returned False')
             await db.commit()
+            refund_ok = True
         except Exception as refund_error:
+            # Release the user row lock BEFORE an independent session inserts
+            # FAILED_REFUND: the new transaction has an FK to the user row and
+            # would otherwise wait for the lock held by this session.
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception(
+                    'Не удалось освободить блокировку перед записью FAILED_REFUND',
+                    user_id=user_id,
+                )
+            await _persist_failed_refund(
+                user_id=user_id,
+                amount_kopeks=final_daily_price,
+                reason='Возврат: ошибка покупки суточного тарифа',
+                error=refund_error,
+            )
             logger.critical(
                 'CRITICAL: не удалось вернуть средства после ошибки покупки суточного тарифа',
-                user_id=db_user.id,
+                user_id=user_id,
                 price_kopeks=final_daily_price,
                 refund_error=refund_error,
+                refund_status='unknown',
+            )
+        if refund_ok:
+            await release_manual_checkout(user_id, manual_token)
+        error_text = texts.t('TARIFF_PURCHASE_ERROR', '❌ Произошла ошибка при оформлении подписки')
+        if not refund_ok:
+            error_text += (
+                '\n\n⚠️ Средства пока не удалось вернуть автоматически. '
+                'Не оплачивайте заказ повторно — обратитесь в поддержку.'
             )
         try:
-            await callback.message.edit_text(
-                texts.t('TARIFF_PURCHASE_ERROR', '❌ Произошла ошибка при оформлении подписки')
-            )
+            await callback.message.edit_text(error_text)
         except Exception:
             pass
         return
+
+    # Post-commit refresh is best effort: the subscription is already durable,
+    # so a refresh failure must never trigger a compensating refund.
+    try:
+        await db.refresh(subscription)
+    except Exception as refresh_error:
+        logger.warning(
+            'Не удалось обновить объект подписки после коммита суточного тарифа',
+            error=refresh_error,
+        )
 
     # Обновляем пользователя в Remnawave
     # При покупке тарифа ВСЕГДА сбрасываем трафик в панели
@@ -2581,24 +3151,30 @@ async def confirm_daily_tariff_purchase(
         )
 
     # Создаем транзакцию
-    await create_transaction(
-        db,
-        user_id=db_user.id,
-        type=TransactionType.SUBSCRIPTION_PAYMENT,
-        amount_kopeks=final_daily_price,
-        description=f'Покупка суточного тарифа {tariff.name} (первый день)',
-    )
+    try:
+        await create_transaction(
+            db,
+            user_id=db_user.id,
+            type=TransactionType.SUBSCRIPTION_PAYMENT,
+            amount_kopeks=final_daily_price,
+            description=f'Покупка суточного тарифа {tariff.name} (первый день)',
+        )
+    except Exception as e:
+        logger.error('Ошибка создания транзакции суточного тарифа', error=e, exc_info=True)
 
     from app.services.referral_purchase_service import register_first_purchase_after_purchase
 
-    await register_first_purchase_after_purchase(
-        referee_id=db_user.id,
-        subscription_id=subscription.id,
-        duration_days=1,
-        paid_amount_kopeks=final_daily_price,
-        source='bot_tariff_purchase',
-        bot=callback.bot,
-    )
+    try:
+        await register_first_purchase_after_purchase(
+            referee_id=db_user.id,
+            subscription_id=subscription.id,
+            duration_days=1,
+            paid_amount_kopeks=final_daily_price,
+            source='bot_tariff_purchase',
+            bot=callback.bot,
+        )
+    except Exception as e:
+        logger.error('Ошибка регистрации первой покупки', error=e, exc_info=True)
 
     # Отправляем уведомление админу
     try:
@@ -2616,16 +3192,9 @@ async def confirm_daily_tariff_purchase(
     except Exception as e:
         logger.error('Ошибка отправки уведомления админу', error=e)
 
-    # Очищаем корзину после успешной покупки (per-subscription в multi-tariff)
-    try:
-        _cart_sub_id = getattr(subscription, 'id', None) if subscription else None
-        if _cart_sub_id and settings.is_multi_tariff_enabled():
-            await user_cart_service.delete_subscription_cart(db_user.id, _cart_sub_id)
-        else:
-            await user_cart_service.delete_user_cart(db_user.id)
-        logger.info('Корзина очищена после покупки суточного тарифа для пользователя', telegram_id=db_user.telegram_id)
-    except Exception as e:
-        logger.error('Ошибка очистки корзины', error=e)
+    # Consume exactly the claimed order version; never touch another cart.
+    await finish_manual_checkout(db_user.id, manual_token)
+    await delete_manual_quote(db_user.id, quote_id)
 
     await state.clear()
 
@@ -2726,22 +3295,28 @@ def get_tariff_extend_confirm_keyboard(
     tariff_id: int,
     period: int,
     language: str,
+    quote_id: str | None = None,
 ) -> InlineKeyboardMarkup:
-    """Создает клавиатуру подтверждения продления по тарифу."""
+    """Создает клавиатуру подтверждения продления по тарифу.
+
+    The confirm button is only emitted together with its immutable quote.
+    A legacy subscription/tariff/period payload would be rejected as stale.
+    """
     texts = get_texts(language)
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    rows: list[list[InlineKeyboardButton]] = []
+    if quote_id:
+        rows.append(
             [
                 InlineKeyboardButton(
                     text=texts.t('TARIFF_RENEW_CONFIRM_BUTTON', 'Подтвердить'),
-                    callback_data=f'tariff_ext_confirm:{subscription_id}:{tariff_id}:{period}',
+                    callback_data=f'tariff_ext_confirm:{quote_id}',
                     style='primary',
                     icon_custom_emoji_id='5334552404736104314',
                 )
-            ],
-            [InlineKeyboardButton(text=texts.CANCEL, callback_data='subscription_extend')],
-        ]
-    )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text=texts.CANCEL, callback_data='subscription_extend')])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def show_tariff_extend(
@@ -2991,6 +3566,16 @@ async def select_tariff_extend_period(
             new_end_date = subscription.end_date + timedelta(days=period) if subscription.end_date else None
         new_end_text = format_local_datetime(new_end_date, '%d.%m.%Y', na_placeholder='—')
 
+        quote_id = await _new_tariff_extend_quote(
+            db_user,
+            subscription_id=subscription.id,
+            tariff_id=tariff_id,
+            period=period,
+            max_price_kopeks=final_price,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user, back_callback='subscription_extend')
+            return
         await callback.message.edit_text(
             texts.t(
                 'TARIFF_RENEW_CONFIRM',
@@ -3003,11 +3588,13 @@ async def select_tariff_extend_period(
             ).format(
                 period=format_period(period),
                 new_date=new_end_text,
-                total=texts.format_price(final_price),
-                balance=texts.format_price(user_balance),
-                after=texts.format_price(user_balance - final_price),
+                total=texts.format_price(final_price, round_kopeks=False),
+                balance=texts.format_price(user_balance, round_kopeks=False),
+                after=texts.format_price(user_balance - final_price, round_kopeks=False),
             ),
-            reply_markup=get_tariff_extend_confirm_keyboard(subscription.id, tariff_id, period, db_user.language),
+            reply_markup=get_tariff_extend_confirm_keyboard(
+                subscription.id, tariff_id, period, db_user.language, quote_id=quote_id
+            ),
             parse_mode='HTML',
         )
     else:
@@ -3030,7 +3617,15 @@ async def select_tariff_extend_period(
             'allowed_squads': tariff.allowed_squads or [],
             'discount_percent': discount_percent,
         }
-        await user_cart_service.save_user_cart(db_user.id, cart_data)
+        token, checkout_enabled = await _start_tariff_checkout(db_user, cart_data, state)
+        if checkout_enabled and not token:
+            await callback.message.edit_text(
+                '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
+                reply_markup=get_back_keyboard(db_user.language),
+                parse_mode='HTML',
+            )
+            await callback.answer()
+            return
 
         await callback.message.edit_text(
             texts.t(
@@ -3041,17 +3636,20 @@ async def select_tariff_extend_period(
                     '<tg-emoji emoji-id="5449444442056441600">📊</tg-emoji> Не хватает: {missing} (баланс: {balance})'
                 ),
             ).format(
-                price=texts.format_price(final_price),
+                price=texts.format_price(final_price, round_kopeks=False),
                 period=format_period(period),
-                missing=texts.format_price(missing),
-                balance=texts.format_price(user_balance),
+                missing=texts.format_price(missing, round_kopeks=False),
+                balance=texts.format_price(user_balance, round_kopeks=False),
             ),
-            reply_markup=get_tariff_extend_insufficient_balance_keyboard(
-                tariff_id,
-                subscription.id if subscription else None,
-                period,
-                db_user.language,
-                missing_kopeks=missing,
+            reply_markup=bind_buttons(
+                get_tariff_extend_insufficient_balance_keyboard(
+                    tariff_id,
+                    subscription.id if subscription else None,
+                    period,
+                    db_user.language,
+                    missing_kopeks=missing,
+                ),
+                token,
             ),
             parse_mode='HTML',
         )
@@ -3060,6 +3658,7 @@ async def select_tariff_extend_period(
         extend_tariff_id=tariff_id,
         extend_period=period,
         extend_discount_percent=discount_percent,
+        final_price=final_price,
         active_subscription_id=subscription.id if subscription else None,
     )
     await callback.answer()
@@ -3074,19 +3673,20 @@ async def confirm_tariff_extend(
 ):
     """Подтверждает продление по тарифу."""
     texts = get_texts(db_user.language)
-
-    # tariff_ext_confirm:{sub_id}:{tariff_id}:{period}
     parts = callback.data.split(':')
-    try:
-        sub_id = int(parts[1])
-        tariff_id = int(parts[2])
-        period = int(parts[3])
-    except (IndexError, ValueError):
-        # Устаревшая/обрезанная кнопка (старый формат без subscription_id) — НЕ
-        # списываем деньги, просим начать заново (issue #3012).
-        await callback.answer(
-            texts.t('TARIFF_RENEW_SESSION_EXPIRED', 'Сессия устарела, откройте продление заново'), show_alert=True
-        )
+    if not _is_quote_callback(parts):
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    quote_id = parts[1]
+    quote = await load_manual_quote(db_user.id, quote_id)
+    if not quote or quote.get('action') != 'tariff_extend':
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    sub_id = quote.get('subscription_id')
+    tariff_id = quote.get('tariff_id')
+    period = quote.get('period_days')
+    if not sub_id or not tariff_id or not period:
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
         return
 
     tariff = await get_tariff_by_id(db, tariff_id)
@@ -3140,6 +3740,65 @@ async def confirm_tariff_extend(
     final_price = result.final_total
     consume_promo = result.promo_offer_discount > 0
 
+    # A resumed/replayed confirmation may carry yesterday's price.  Never
+    # charge more than shown: refresh the confirmation with the current total.
+    confirmed_price = quote.get('max_price_kopeks')
+    try:
+        confirmed_price = int(confirmed_price) if confirmed_price is not None else None
+    except (TypeError, ValueError):
+        confirmed_price = None
+    if confirmed_price is not None and final_price > confirmed_price:
+        await state.update_data(final_price=final_price)
+        user_balance = db_user.balance_kopeks or 0
+        now = datetime.now(UTC)
+        new_end_date = _referral_conversion_end_date(subscription, period, now)
+        if new_end_date is None:
+            new_end_date = subscription.end_date + timedelta(days=period) if subscription.end_date else None
+        new_end_text = format_local_datetime(new_end_date, '%d.%m.%Y', na_placeholder='—')
+        confirmation_text = texts.t(
+            'TARIFF_RENEW_CONFIRM',
+            (
+                '<tg-emoji emoji-id="5269616102698163129">📋</tg-emoji> <b>Подтверждение</b>\n\n'
+                '<tg-emoji emoji-id="5116444615301399317">💠</tg-emoji> Продление: +{period} (до {new_date})\n'
+                '<tg-emoji emoji-id="5449444442056441600">📊</tg-emoji> {total}\n'
+                '      баланс {balance} → {after}'
+            ),
+        ).format(
+            period=format_period(period),
+            new_date=new_end_text,
+            total=texts.format_price(final_price, round_kopeks=False),
+            balance=texts.format_price(user_balance, round_kopeks=False),
+            after=texts.format_price(user_balance - final_price, round_kopeks=False),
+        )
+        quote_id = await _new_tariff_extend_quote(
+            db_user,
+            subscription_id=subscription.id,
+            tariff_id=tariff_id,
+            period=period,
+            max_price_kopeks=final_price,
+            bound_token=quote.get('bound_checkout_token'),
+            discover_bound_token=False,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user, back_callback='subscription_extend')
+            return
+        await callback.message.edit_text(
+            confirmation_text,
+            reply_markup=get_tariff_extend_confirm_keyboard(
+                subscription.id,
+                tariff_id,
+                period,
+                db_user.language,
+                quote_id=quote_id,
+            ),
+            parse_mode='HTML',
+        )
+        try:
+            await callback.answer('Цена изменилась — подтвердите новую стоимость')
+        except Exception:
+            pass
+        return
+
     # Проверяем баланс
     user_balance = db_user.balance_kopeks or 0
     if final_price > 0 and user_balance < final_price:
@@ -3152,6 +3811,22 @@ async def confirm_tariff_extend(
     # «Подписка продлена…». Второй answer после раннего был бы отклонён.
     # Если панельный синк займёт больше 30 секунд, тост просто не дойдёт —
     # экран подписки всё равно обновится.
+
+    # The immutable quote carries the provider checkout captured at render
+    # time.  It must not adopt a cart created after rendering: that newer order
+    # stays alive and cannot be silently consumed by this old button.
+    bound_token = quote.get('bound_checkout_token')
+    if await bound_checkout_was_replaced(db_user.id, bound_token):
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    claim_token = bound_token or quote_id
+    manual_token, checkout_busy = await begin_manual_checkout(db_user.id, claim_token)
+    if checkout_busy:
+        await callback.answer(
+            '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата.',
+            show_alert=True,
+        )
+        return
 
     try:
         # Списание идёт в ТОЙ ЖЕ транзакции, что и продление, и запись об
@@ -3167,7 +3842,9 @@ async def confirm_tariff_extend(
             commit=False,
         )
         if not success:
+            user_id = db_user.id
             await db.rollback()
+            await release_manual_checkout(user_id, manual_token)
             try:
                 await callback.message.edit_text(texts.t('TARIFF_PURCHASE_CHARGE_ERROR', '❌ Ошибка списания баланса'))
             except Exception:
@@ -3204,11 +3881,13 @@ async def confirm_tariff_extend(
         # Одна единица: списание + новый срок + запись об оплате.
         await db.commit()
     except Exception as e:
+        user_id = db_user.id
         logger.error('Ошибка при продлении тарифа', error=e, exc_info=True)
         try:
             await db.rollback()
         except Exception:
             pass
+        await release_manual_checkout(user_id, manual_token)
         try:
             await callback.message.edit_text(
                 texts.t('TARIFF_RENEW_ERROR', '❌ Произошла ошибка при продлении подписки')
@@ -3222,16 +3901,22 @@ async def confirm_tariff_extend(
         return
 
     # ── Побочные эффекты только после успешного коммита покупки ──
-    await _emit_purchase_transaction_side_effects(
-        transaction,
-        amount_kopeks=final_price,
-        user_id=db_user.id,
-        description=f'Продление тарифа {tariff.name} на {period} дней',
-    )
+    try:
+        await _emit_purchase_transaction_side_effects(
+            transaction,
+            amount_kopeks=final_price,
+            user_id=db_user.id,
+            description=f'Продление тарифа {tariff.name} на {period} дней',
+        )
+    except Exception as e:
+        logger.error('Ошибка побочных эффектов транзакции', error=e, exc_info=True)
 
     # Ручное продление сдвигает ближайшее автосписание Lava (best-effort):
     # extend_subscription делает это сам только при commit=True.
-    await _shift_lava_next_charge_after_purchase(db, subscription.id, period)
+    try:
+        await _shift_lava_next_charge_after_purchase(db, subscription.id, period)
+    except Exception as e:
+        logger.error('Ошибка сдвига автосписания Lava', error=e, exc_info=True)
 
     # Обновляем пользователя в Remnawave
     try:
@@ -3264,14 +3949,17 @@ async def confirm_tariff_extend(
 
     from app.services.referral_purchase_service import register_first_purchase_after_purchase
 
-    await register_first_purchase_after_purchase(
-        referee_id=db_user.id,
-        subscription_id=subscription.id,
-        duration_days=period,
-        paid_amount_kopeks=final_price,
-        source='bot_tariff_extend',
-        bot=callback.bot,
-    )
+    try:
+        await register_first_purchase_after_purchase(
+            referee_id=db_user.id,
+            subscription_id=subscription.id,
+            duration_days=period,
+            paid_amount_kopeks=final_price,
+            source='bot_tariff_extend',
+            bot=callback.bot,
+        )
+    except Exception as e:
+        logger.error('Ошибка регистрации первой покупки', error=e, exc_info=True)
 
     # Отправляем уведомление админу
     try:
@@ -3289,16 +3977,9 @@ async def confirm_tariff_extend(
     except Exception as e:
         logger.error('Ошибка отправки уведомления админу', error=e)
 
-    # Очищаем корзину после успешной покупки (per-subscription в multi-tariff)
-    try:
-        _cart_sub_id = getattr(subscription, 'id', None) if subscription else None
-        if _cart_sub_id and settings.is_multi_tariff_enabled():
-            await user_cart_service.delete_subscription_cart(db_user.id, _cart_sub_id)
-        else:
-            await user_cart_service.delete_user_cart(db_user.id)
-        logger.info('Корзина очищена после продления тарифа для пользователя', telegram_id=db_user.telegram_id)
-    except Exception as e:
-        logger.error('Ошибка очистки корзины', error=e)
+    # Consume exactly the claimed order version; another cart is untouched.
+    await finish_manual_checkout(db_user.id, manual_token)
+    await delete_manual_quote(db_user.id, quote_id)
 
     await state.clear()
 
@@ -5598,6 +6279,7 @@ async def return_to_saved_tariff_cart(
     # Проверяем баланс (при 100% скидке — пропускаем)
     if total_price > 0 and user_balance < total_price:
         missing = total_price - user_balance
+        checkout_token = cart_data.get('checkout_id')
 
         if cart_mode == 'daily_tariff_purchase':
             await callback.message.edit_text(
@@ -5615,7 +6297,10 @@ async def return_to_saved_tariff_cart(
                     balance=format_price_kopeks(user_balance),
                     missing=format_price_kopeks(missing),
                 ),
-                reply_markup=get_daily_tariff_insufficient_balance_keyboard(tariff_id, db_user.language),
+                reply_markup=bind_buttons(
+                    get_daily_tariff_insufficient_balance_keyboard(tariff_id, db_user.language),
+                    checkout_token,
+                ),
                 parse_mode='HTML',
             )
         elif cart_mode == 'extend':
@@ -5642,12 +6327,15 @@ async def return_to_saved_tariff_cart(
                     balance=format_price_kopeks(user_balance),
                     missing=format_price_kopeks(missing),
                 ),
-                reply_markup=get_tariff_extend_insufficient_balance_keyboard(
-                    tariff_id,
-                    cart_data.get('subscription_id'),
-                    period,
-                    db_user.language,
-                    missing_kopeks=missing,
+                reply_markup=bind_buttons(
+                    get_tariff_extend_insufficient_balance_keyboard(
+                        tariff_id,
+                        cart_data.get('subscription_id'),
+                        period,
+                        db_user.language,
+                        missing_kopeks=missing,
+                    ),
+                    checkout_token,
                 ),
                 parse_mode='HTML',
             )
@@ -5669,8 +6357,11 @@ async def return_to_saved_tariff_cart(
                     balance=format_price_kopeks(user_balance),
                     missing=format_price_kopeks(missing),
                 ),
-                reply_markup=get_tariff_insufficient_balance_keyboard(
-                    tariff_id, period, db_user.language, missing_kopeks=missing
+                reply_markup=bind_buttons(
+                    get_tariff_insufficient_balance_keyboard(
+                        tariff_id, period, db_user.language, missing_kopeks=missing
+                    ),
+                    checkout_token,
                 ),
                 parse_mode='HTML',
             )
@@ -5698,6 +6389,17 @@ async def return_to_saved_tariff_cart(
 
     if cart_mode == 'daily_tariff_purchase':
         daily_price = cart_data.get('daily_price_kopeks', total_price)
+        await state.update_data(final_price=daily_price)
+        quote_id = await _new_daily_quote(
+            db_user,
+            tariff_id=tariff_id,
+            max_price_kopeks=daily_price,
+            bound_token=cart_data.get('checkout_id'),
+            discover_bound_token=False,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user)
+            return
 
         await callback.message.edit_text(
             texts.t(
@@ -5718,7 +6420,7 @@ async def return_to_saved_tariff_cart(
                 balance=format_price_kopeks(user_balance),
                 after=format_price_kopeks(user_balance - daily_price),
             ),
-            reply_markup=get_daily_tariff_confirm_keyboard(tariff_id, db_user.language),
+            reply_markup=get_daily_tariff_confirm_keyboard(tariff_id, db_user.language, quote_id=quote_id),
             parse_mode='HTML',
         )
     elif cart_mode == 'extend':
@@ -5733,6 +6435,18 @@ async def return_to_saved_tariff_cart(
 
         # subscription_id обязателен в callback продления (issue #3012), берём из корзины
         _extend_sub_id = cart_data.get('subscription_id')
+        quote_id = await _new_tariff_extend_quote(
+            db_user,
+            subscription_id=_extend_sub_id,
+            tariff_id=tariff_id,
+            period=period,
+            max_price_kopeks=total_price,
+            bound_token=cart_data.get('checkout_id'),
+            discover_bound_token=False,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user)
+            return
 
         await callback.message.edit_text(
             texts.t(
@@ -5761,7 +6475,7 @@ async def return_to_saved_tariff_cart(
                     [
                         InlineKeyboardButton(
                             text=texts.t('TARIFF_RENEW_CONFIRM_BUTTON', '✅ Подтвердить продление'),
-                            callback_data=f'tariff_ext_confirm:{_extend_sub_id}:{tariff_id}:{period}',
+                            callback_data=f'tariff_ext_confirm:{quote_id}',
                         )
                     ],
                     [
@@ -5791,6 +6505,19 @@ async def return_to_saved_tariff_cart(
                 'TARIFF_PURCHASE_DISCOUNT_SHORT_LINE', '\n🎁 Скидка: {percent}% (-{amount})'
             ).format(percent=discount_percent, amount=format_price_kopeks(original_price - total_price))
 
+        quote_id = await _new_tariff_purchase_quote(
+            db_user,
+            tariff_id=tariff_id,
+            period=period,
+            existing_subscription_id=_cart_sub_id,
+            max_price_kopeks=total_price,
+            bound_token=cart_data.get('checkout_id'),
+            discover_bound_token=False,
+        )
+        if not quote_id:
+            await _show_quote_unavailable(callback, db_user)
+            return
+
         await callback.message.edit_text(
             texts.t(
                 'TARIFF_PURCHASE_CONFIRM',
@@ -5805,11 +6532,11 @@ async def return_to_saved_tariff_cart(
                 discount=discount_text,
                 period=format_period(period),
                 new_date=new_end_text,
-                total=texts.format_price(total_price),
-                balance=texts.format_price(user_balance),
-                after=texts.format_price(user_balance - total_price),
+                total=texts.format_price(total_price, round_kopeks=False),
+                balance=texts.format_price(user_balance, round_kopeks=False),
+                after=texts.format_price(user_balance - total_price, round_kopeks=False),
             ),
-            reply_markup=get_tariff_confirm_keyboard(tariff_id, period, db_user.language),
+            reply_markup=get_tariff_confirm_keyboard(tariff_id, period, db_user.language, quote_id=quote_id),
             parse_mode='HTML',
         )
 

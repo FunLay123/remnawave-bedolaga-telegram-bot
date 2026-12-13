@@ -49,6 +49,35 @@ async def _db(monkeypatch, tmp_path) -> AsyncIterator[async_sessionmaker[AsyncSe
         await engine.dispose()
 
 
+QUOTE_ID = 'abcdef1234567890'
+BOUND_TOKEN = 'aaaaaaaaaaaaaaaa'
+
+
+def _use_quote(monkeypatch, action: str) -> str:
+    """Install an immutable quote and return the real confirmation callback."""
+    quote = {
+        'user_id': USER_ID,
+        'action': action,
+        'tariff_id': TARIFF_ID,
+        'period_days': 30,
+        'subscription_id': SUB_ID,
+        'match_without_subscription': False,
+        'max_price_kopeks': PRICE,
+        'bound_checkout_token': BOUND_TOKEN,
+    }
+
+    async def fake_load(user_id, quote_id):
+        return dict(quote) if quote_id == QUOTE_ID else None
+
+    monkeypatch.setattr(tariff_mod, 'load_manual_quote', fake_load)
+    monkeypatch.setattr(tariff_mod, 'delete_manual_quote', AsyncMock())
+    monkeypatch.setattr(tariff_mod, 'begin_manual_checkout', AsyncMock(return_value=(BOUND_TOKEN, False)))
+    monkeypatch.setattr(tariff_mod, 'finish_manual_checkout', AsyncMock())
+    monkeypatch.setattr(tariff_mod, 'release_manual_checkout', AsyncMock())
+    prefix = 'tariff_confirm' if action == 'tariff_purchase' else 'tariff_ext_confirm'
+    return f'{prefix}:{QUOTE_ID}'
+
+
 def _callback(data: str) -> SimpleNamespace:
     return SimpleNamespace(
         data=data,
@@ -180,7 +209,7 @@ async def test_extend_failure_between_debit_and_commit_leaves_no_trace(monkeypat
             monkeypatch.setattr(tariff_mod, '_persist_failed_refund', failed_refund, raising=False)
 
             await inspect.unwrap(tariff_mod.confirm_tariff_extend)(
-                _callback(f'tariff_ext_confirm:{SUB_ID}:{TARIFF_ID}:30'),
+                _callback(_use_quote(monkeypatch, 'tariff_extend')),
                 user,
                 db,
                 _state(),
@@ -224,7 +253,7 @@ async def test_extend_journal_failure_rolls_back_whole_purchase(monkeypatch, tmp
             )
 
             await inspect.unwrap(tariff_mod.confirm_tariff_extend)(
-                _callback(f'tariff_ext_confirm:{SUB_ID}:{TARIFF_ID}:30'),
+                _callback(_use_quote(monkeypatch, 'tariff_extend')),
                 user,
                 db,
                 _state(),
@@ -262,7 +291,7 @@ async def test_successful_extend_commits_debit_term_and_single_payment(monkeypat
             )
 
             await inspect.unwrap(tariff_mod.confirm_tariff_extend)(
-                _callback(f'tariff_ext_confirm:{SUB_ID}:{TARIFF_ID}:30'),
+                _callback(_use_quote(monkeypatch, 'tariff_extend')),
                 user,
                 db,
                 _state(),
@@ -311,7 +340,7 @@ async def test_tariff_purchase_failure_between_debit_and_commit_leaves_no_trace(
             monkeypatch.setattr(tariff_mod, '_persist_failed_refund', AsyncMock(), raising=False)
 
             await inspect.unwrap(tariff_mod.confirm_tariff_purchase)(
-                _callback(f'tariff_confirm:{TARIFF_ID}:30'),
+                _callback(_use_quote(monkeypatch, 'tariff_purchase')),
                 user,
                 db,
                 _state(),
@@ -353,7 +382,7 @@ async def test_tariff_purchase_renewal_keeps_post_commit_lava_shift(monkeypatch,
             )
 
             await inspect.unwrap(tariff_mod.confirm_tariff_purchase)(
-                _callback(f'tariff_confirm:{TARIFF_ID}:30'),
+                _callback(_use_quote(monkeypatch, 'tariff_purchase')),
                 user,
                 db,
                 _state(),
@@ -393,7 +422,7 @@ async def test_emitter_rollback_does_not_block_panel_or_referral(monkeypatch, tm
             )
 
             await inspect.unwrap(tariff_mod.confirm_tariff_extend)(
-                _callback(f'tariff_ext_confirm:{SUB_ID}:{TARIFF_ID}:30'),
+                _callback(_use_quote(monkeypatch, 'tariff_extend')),
                 user,
                 db,
                 _state(),
@@ -478,9 +507,7 @@ async def test_admin_refund_after_rollback_restores_balance(monkeypatch, tmp_pat
             assert fresh_user is not None
             assert fresh_user.balance_kopeks == INITIAL_BALANCE
 
-            result = await check.execute(
-                select(Transaction).where(Transaction.type == TransactionType.REFUND.value)
-            )
+            result = await check.execute(select(Transaction).where(Transaction.type == TransactionType.REFUND.value))
             refunds = list(result.scalars().all())
 
         assert len(refunds) == 1

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database.models import PaymentMethod, TransactionType
 from app.services.payment.errors import PaymentStatusCheckError
+from app.services.subscription_invoice import checkout_owns_result, checkout_token, invoice_metadata
 from app.utils.payment_logger import payment_logger as logger
 from app.utils.user_utils import format_referrer_info
 
@@ -111,7 +112,7 @@ class YooKassaPaymentMixin:
         try:
             amount_rubles = amount_kopeks / 100
 
-            payment_metadata = metadata.copy() if metadata else {}
+            payment_metadata = invoice_metadata(metadata.copy() if metadata else {})
 
             # Всегда добавляем telegram_id в метаданные для возможности возврата платежа
             if user_id is not None and 'user_telegram_id' not in payment_metadata:
@@ -215,7 +216,7 @@ class YooKassaPaymentMixin:
         try:
             amount_rubles = amount_kopeks / 100
 
-            payment_metadata = metadata.copy() if metadata else {}
+            payment_metadata = invoice_metadata(metadata.copy() if metadata else {})
 
             # Всегда добавляем telegram_id в метаданные для возможности возврата платежа
             if user_id is not None and 'user_telegram_id' not in payment_metadata:
@@ -378,6 +379,7 @@ class YooKassaPaymentMixin:
                     payment.amount_kopeks,
                     failed_method,
                     getattr(payment, 'id', None),
+                    checkout_token(getattr(payment, 'metadata_json', None)),
                 )
             except Exception as fallback_error:  # pragma: no cover - диагностический лог
                 logger.warning(
@@ -970,7 +972,12 @@ class YooKassaPaymentMixin:
                     # Для рекуррентных автоплатежей уведомления отправляет recurrent_payment_service
                     if not is_recurrent_topup:
                         # Отправляем уведомление пользователю (только Telegram-пользователям)
-                        if getattr(self, 'bot', None) and user.telegram_id and settings.is_notifications_enabled():
+                        if (
+                            getattr(self, 'bot', None)
+                            and user.telegram_id
+                            and settings.is_notifications_enabled()
+                            and not await checkout_owns_result(user.id, payment_metadata)
+                        ):
                             try:
                                 # Передаем только простые данные, чтобы избежать проблем с ленивой загрузкой
                                 await self._send_payment_success_notification(
@@ -987,10 +994,10 @@ class YooKassaPaymentMixin:
                         # Проверяем наличие сохраненной корзины для возврата к оформлению подписки
                         # ВАЖНО: этот код должен выполняться даже при ошибках в уведомлениях
                         try:
-                            from app.services.payment.common import send_cart_notification_after_topup
+                            from app.services.payment.common import complete_topup_after_credit
 
-                            await send_cart_notification_after_topup(
-                                user, payment.amount_kopeks, db, getattr(self, 'bot', None)
+                            await complete_topup_after_credit(
+                                db, user, payment.amount_kopeks, getattr(self, 'bot', None), payment_metadata
                             )
                         except Exception as e:
                             logger.error(
@@ -1587,6 +1594,7 @@ class YooKassaPaymentMixin:
                     payment.amount_kopeks,
                     failed_method,
                     getattr(payment, 'id', None),
+                    checkout_token(getattr(payment, 'metadata_json', None)),
                 )
             except Exception as fallback_error:  # pragma: no cover - диагностический лог
                 logger.warning(

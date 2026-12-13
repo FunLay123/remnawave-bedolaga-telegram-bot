@@ -3741,6 +3741,32 @@ async def get_subscription_by_id_for_user(db: AsyncSession, subscription_id: int
     return result.scalar_one_or_none()
 
 
+async def get_subscription_by_id_for_user_locked(
+    db: AsyncSession, subscription_id: int, user_id: int
+) -> Subscription | None:
+    """Ownership-scoped row lock with fresh values (auto-purchase revalidation).
+
+    ``populate_existing`` is required: a plain SELECT may return the stale
+    identity-map instance, so a concurrent tariff switch would go unnoticed even
+    after the row lock is taken.  The lock is held until the caller's next
+    commit, which is the extension itself.
+    """
+    result = await db.execute(
+        select(Subscription)
+        .options(
+            selectinload(Subscription.user),
+            selectinload(Subscription.tariff),
+        )
+        .where(
+            Subscription.id == subscription_id,
+            Subscription.user_id == user_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
 async def get_subscription_by_id(db: AsyncSession, subscription_id: int) -> Subscription | None:
     """Get subscription by ID (admin use only, no ownership check)."""
     result = await db.execute(

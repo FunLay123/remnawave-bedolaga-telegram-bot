@@ -860,6 +860,10 @@ async def purchase_tariff(
                     'cart_mode': 'daily_tariff_purchase',
                     'tariff_id': tariff.id,
                     'is_daily': True,
+                    # Same identity the render-time daily quote lookup uses.
+                    # Without it a saved cart is invisible to that lookup and a
+                    # later manual purchase creates an independent claim.
+                    'period_days': 1,
                     'daily_price_kopeks': price_kopeks,
                     'total_price': price_kopeks,
                     'user_id': user.id,

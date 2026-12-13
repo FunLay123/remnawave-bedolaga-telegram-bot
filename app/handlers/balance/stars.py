@@ -16,6 +16,7 @@ from app.keyboards.topup_amounts import get_topup_amount_keyboard
 from app.localization.texts import get_texts
 from app.services.payment_method_config_service import get_method_amount_limits
 from app.services.payment_service import PaymentService
+from app.services.subscription_invoice import bind_buttons, current_checkout_token, invoice_payload, split_checkout
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
 from app.utils.notification_emoji import style_notification_text
@@ -79,7 +80,11 @@ async def start_stars_payment(callback: types.CallbackQuery, db_user: User, stat
     min_amount, max_amount = await _get_stars_limits()
     message_text = payment_amount_text(stars_name, min_amount, max_amount)
 
+    _, checkout_token = split_checkout(callback.data)
+    if checkout_token:
+        await state.update_data(checkout_token=checkout_token)
     keyboard = await get_topup_amount_keyboard('stars', db_user.language, back_callback='balance_topup')
+    keyboard = bind_buttons(keyboard, checkout_token or current_checkout_token())
 
     await callback.message.edit_text(message_text, reply_markup=keyboard, parse_mode='HTML')
 
@@ -136,6 +141,8 @@ async def process_stars_payment_amount(message: types.Message, db_user: User, am
         stars_name = settings.get_telegram_stars_display_name()
         test_mode = _is_stars_test_allowed(db_user)
         test_token: str | None = None
+        # Токен явного чекаута едет в payload: Telegram вернёт его байт-в-байт.
+        payload = invoice_payload(f'balance_{db_user.id}_{amount_kopeks}')
 
         if test_mode:
             test_token = secrets.token_urlsafe(8)
@@ -151,7 +158,7 @@ async def process_stars_payment_amount(message: types.Message, db_user: User, am
             invoice_link = await payment_service.create_stars_invoice(
                 amount_kopeks=amount_kopeks,
                 description=f'Пополнение баланса на {texts.format_price(amount_kopeks)}',
-                payload=f'balance_{db_user.id}_{amount_kopeks}',
+                payload=payload,
             )
             keyboard = payment_invoice_keyboard(
                 language=db_user.language,
@@ -193,6 +200,7 @@ async def process_stars_payment_amount(message: types.Message, db_user: User, am
                 stars_test_token=test_token,
                 stars_test_amount_kopeks=amount_kopeks,
                 stars_test_stars_amount=stars_amount,
+                stars_test_payload=payload,
             )
 
         await state.set_state(None)
@@ -231,6 +239,7 @@ async def confirm_stars_test_payment(
         return
 
     stars_amount = data.get('stars_test_stars_amount') or settings.rubles_to_stars(amount_kopeks / 100)
+    payload = data.get('stars_test_payload') or invoice_payload(f'balance_{db_user.id}_{amount_kopeks}')
 
     # Снимаем «часики» до похода в сервис: зачисление с побочками может идти
     # секунды, а Telegram ждёт ответ на нажатие недолго.
@@ -241,7 +250,7 @@ async def confirm_stars_test_payment(
         db=db,
         user_id=db_user.id,
         stars_amount=stars_amount,
-        payload=f'balance_{db_user.id}_{amount_kopeks}',
+        payload=payload,
         telegram_payment_charge_id=f'stars_test_{token}',
     )
 
@@ -257,6 +266,10 @@ async def confirm_stars_test_payment(
 
     if result.already_processed:
         await callback.message.answer('ℹ️ Этот тестовый платёж уже зачислен')
+        return
+
+    if result.checkout_handled:
+        # Итоговый экран привязанного чекаута уже отправлен finish_checkout.
         return
 
     try:

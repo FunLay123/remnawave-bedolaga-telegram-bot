@@ -211,6 +211,102 @@ class UserCartService:
             logger.error('Ошибка удаления глобальной корзины пользователя', user_id=user_id, error=e)
             return False
 
+    async def delete_cart_version(self, user_id: int, checkout_token: str) -> bool:
+        """Delete only the cart version carrying ``checkout_token``.
+
+        A payment for cart A must never erase a newer cart B saved while the
+        payment was in flight.  Reads and deletes run in one WATCH/MULTI
+        transaction where the client supports it; the plain fallback is only
+        for lightweight test doubles.
+        """
+        client = self._get_redis_client()
+        if client is None or not checkout_token:
+            return False
+
+        global_key = f'user_cart:{user_id}'
+        try:
+            raw_global = await client.get(global_key)
+            data = self._parse_cart(raw_global)
+            keys = [global_key]
+            if data and data.get('subscription_id') is not None:
+                try:
+                    keys.append(self._subscription_cart_key(user_id, int(data['subscription_id'])))
+                except (TypeError, ValueError):
+                    pass
+
+            # A bound cart can live under a different per-subscription key if
+            # the global entry was already replaced.  Include all candidates.
+            try:
+                cursor: int | bytes = 0
+                while True:
+                    cursor, found = await client.scan(cursor=cursor, match=f'user_cart:{user_id}:sub:*', count=50)
+                    for raw_key in found:
+                        key = raw_key.decode() if isinstance(raw_key, bytes) else raw_key
+                        if key not in keys:
+                            keys.append(key)
+                    if not cursor or cursor == 0 or cursor == b'0':
+                        break
+            except Exception:
+                pass
+
+            pipeline_factory = getattr(client, 'pipeline', None)
+            if pipeline_factory is None:
+                return await self._delete_matching_keys(client, keys, checkout_token)
+
+            async with pipeline_factory(transaction=True) as pipe:
+                await pipe.watch(*keys)
+                raws = [await pipe.get(key) for key in keys]
+                matched = [key for key, raw in zip(keys, raws, strict=True) if self._cart_token(raw) == checkout_token]
+                if not matched:
+                    await pipe.reset()
+                    return False
+                pipe.multi()
+                pipe.delete(*matched)
+                result = await pipe.execute()
+                return bool(result and any(result))
+        except Exception as error:
+            logger.error(
+                'Ошибка удаления конкретной версии корзины',
+                user_id=user_id,
+                checkout_token=checkout_token,
+                error=error,
+            )
+            return False
+
+    @staticmethod
+    def _parse_cart(raw: bytes | str | None) -> dict[str, Any] | None:
+        if not raw:
+            return None
+        try:
+            if isinstance(raw, bytes):
+                raw = raw.decode()
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+            return None
+
+    @classmethod
+    def _cart_token(cls, raw: bytes | str | None) -> str | None:
+        data = cls._parse_cart(raw)
+        if not data:
+            return None
+        token = data.get('checkout_id')
+        return token if isinstance(token, str) else None
+
+    async def _delete_matching_keys(self, client, keys: list[str], checkout_token: str) -> bool:
+        matched = []
+        for key in keys:
+            try:
+                raw = await client.get(key)
+            except Exception:
+                continue
+            if self._cart_token(raw) == checkout_token:
+                matched.append(key)
+        if not matched:
+            return False
+        result = await client.delete(*matched)
+        return bool(result)
+
     async def has_user_cart(self, user_id: int) -> bool:
         """
         Проверить наличие корзины у пользователя.

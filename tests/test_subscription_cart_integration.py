@@ -66,12 +66,13 @@ async def test_save_cart_and_redirect_to_topup(mock_callback_query, mock_state, 
     """Тест сохранения корзины и перенаправления к пополнению"""
     # Мокаем все зависимости
     with (
-        patch('app.handlers.subscription.purchase.user_cart_service') as mock_cart_service,
+        patch(
+            'app.handlers.subscription.purchase.save_checkout',
+            AsyncMock(return_value='abcdef1234567890'),
+        ) as mock_save_checkout,
         patch('app.handlers.subscription.purchase.get_payment_methods_keyboard_with_cart') as mock_keyboard_func,
         patch('app.localization.texts.get_texts') as mock_get_texts,
     ):
-        # Подготовим моки
-        mock_cart_service.save_user_cart = AsyncMock(return_value=True)
         mock_keyboard = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text='✅', callback_data='confirm')]]
         )
@@ -87,11 +88,9 @@ async def test_save_cart_and_redirect_to_topup(mock_callback_query, mock_state, 
         # Вызываем функцию
         await save_cart_and_redirect_to_topup(mock_callback_query, mock_state, mock_user, missing_amount)
 
-        # Проверяем, что данные были сохранены в корзину
-        mock_cart_service.save_user_cart.assert_called_once()
-        args, kwargs = mock_cart_service.save_user_cart.call_args
-        saved_user_id, saved_cart_data = args
-
+        # Корзина сохраняется через единый bind-checkout (токен + offer).
+        mock_save_checkout.assert_awaited_once()
+        saved_user_id, saved_cart_data = mock_save_checkout.await_args.args
         assert saved_user_id == mock_user.id
         assert saved_cart_data['period_days'] == 30
         assert saved_cart_data['countries'] == ['ru']

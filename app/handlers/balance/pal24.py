@@ -16,6 +16,7 @@ from app.keyboards.inline import get_back_keyboard
 from app.keyboards.topup_amounts import get_topup_amount_keyboard
 from app.localization.texts import get_texts
 from app.services.payment_service import PaymentService
+from app.services.subscription_invoice import bind_buttons, current_checkout_token, invoice_context, split_checkout
 from app.states import BalanceStates
 from app.utils.decorators import error_handler
 from app.utils.notification_emoji import style_notification_text
@@ -259,7 +260,10 @@ async def start_pal24_payment(
         settings.PAL24_MAX_AMOUNT_KOPEKS,
     )
 
-    keyboard = await get_topup_amount_keyboard('pal24', db_user.language, back_callback='balance_topup')
+    keyboard = bind_buttons(
+        await get_topup_amount_keyboard('pal24', db_user.language, back_callback='balance_topup'),
+        current_checkout_token(),
+    )
 
     await callback.message.edit_text(
         message_text,
@@ -377,7 +381,7 @@ async def process_pal24_payment_amount(
 
     await message.answer(
         payment_submethod_text(settings.get_pal24_display_name()),
-        reply_markup=types.InlineKeyboardMarkup(inline_keyboard=method_buttons),
+        reply_markup=bind_buttons(types.InlineKeyboardMarkup(inline_keyboard=method_buttons), current_checkout_token()),
         parse_mode='HTML',
     )
 
@@ -402,19 +406,21 @@ async def handle_pal24_method_selection(
         await state.clear()
         return
 
-    method = 'sbp' if callback.data.endswith('_sbp') else 'card'
+    base_data, checkout_token = split_checkout(callback.data)
+    method = 'sbp' if base_data.endswith('_sbp') else 'card'
 
     await callback.answer()
 
     async with AsyncSessionLocal() as db:
-        await _send_pal24_payment_message(
-            callback.message,
-            db_user,
-            db,
-            int(amount_kopeks),
-            method,
-            state,
-        )
+        with invoice_context(checkout_token):
+            await _send_pal24_payment_message(
+                callback.message,
+                db_user,
+                db,
+                int(amount_kopeks),
+                method,
+                state,
+            )
 
 
 @error_handler

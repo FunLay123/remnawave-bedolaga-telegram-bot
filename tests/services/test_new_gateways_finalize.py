@@ -200,6 +200,29 @@ async def test_credits_exact_amount_and_creates_transaction(
 
 @pytest.mark.parametrize(('mixin', 'crud', 'prefix', 'method'), GATEWAYS)
 @pytest.mark.anyio('asyncio')
+async def test_balance_change_reports_credit_before_bound_purchase(
+    monkeypatch: pytest.MonkeyPatch, wired: dict, mixin: Any, crud: Any, prefix: str, method: PaymentMethod
+) -> None:
+    """new_balance — после зачисления, но до списания за подписку."""
+    _link_patch(monkeypatch, crud, prefix, wired)
+    payment = FakePayment(prefix, amount_kopeks=125000)
+    db = FakeSession()
+
+    async def fake_complete(_db: Any, user: FakeUser, _amount: int, _bot: Any, _metadata: dict) -> bool:
+        user.balance_kopeks -= 100000  # привязанная подписка списала часть баланса
+        return True
+
+    monkeypatch.setattr(payment_common, 'complete_topup_after_credit', fake_complete)
+
+    assert await _finalize(_service(), prefix, db, payment) is True
+
+    assert payment.metadata_json['balance_change']['old_balance'] == 0
+    assert payment.metadata_json['balance_change']['new_balance'] == 125000
+    assert wired['user'].balance_kopeks == 25000
+
+
+@pytest.mark.parametrize(('mixin', 'crud', 'prefix', 'method'), GATEWAYS)
+@pytest.mark.anyio('asyncio')
 async def test_does_not_credit_twice_when_transaction_linked(
     monkeypatch: pytest.MonkeyPatch, wired: dict, mixin: Any, crud: Any, prefix: str, method: PaymentMethod
 ) -> None:
