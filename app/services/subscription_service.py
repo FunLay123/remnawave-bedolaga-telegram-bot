@@ -346,8 +346,11 @@ class SubscriptionService:
                     reset_traffic=reset_traffic,
                 )
 
-                logger.info('✅ Создан/обновлен RemnaWave пользователь для подписки', subscription_id=subscription.id)
-                logger.info('🔗 Ссылка на подписку', subscription_url=updated_user.subscription_url)
+                create_log_kwargs: dict[str, Any] = {'subscription_id': subscription.id}
+                panel_status = getattr(updated_user, 'status', None)
+                if panel_status is not None:
+                    create_log_kwargs['panel_status'] = getattr(panel_status, 'value', panel_status)
+                logger.info('✅ Создан/обновлен RemnaWave пользователь для подписки', **create_log_kwargs)
                 strategy_name = settings.DEFAULT_TRAFFIC_RESET_STRATEGY
                 logger.info('📊 Стратегия сброса трафика', strategy_name=strategy_name)
                 return updated_user
@@ -634,9 +637,6 @@ class SubscriptionService:
                 pass  # tariff может быть None или уже загружен
 
             current_time = datetime.now(UTC)
-            # Определяем актуальный статус для отправки в RemnaWave
-            # НЕ меняем статус подписки здесь - это задача scheduled job
-            is_actually_active = is_subscription_live(user, subscription, now=current_time)
 
             # Логируем если статус и end_date не согласованы (для отладки)
             if (
@@ -762,12 +762,11 @@ class SubscriptionService:
                     reset_traffic=reset_traffic,
                 )
 
-                status_text = 'активным' if is_actually_active else 'истёкшим'
-                logger.info(
-                    '✅ Обновлен RemnaWave пользователь со статусом',
-                    remnawave_id=remnawave_id,
-                    status_text=status_text,
-                )
+                panel_status = getattr(updated_user, 'status', None)
+                update_log_kwargs: dict[str, Any] = {'remnawave_id': remnawave_id}
+                if panel_status is not None:
+                    update_log_kwargs['panel_status'] = getattr(panel_status, 'value', panel_status)
+                logger.info('✅ Обновлен RemnaWave пользователь', **update_log_kwargs)
                 strategy_name = settings.DEFAULT_TRAFFIC_RESET_STRATEGY
                 logger.info('📊 Стратегия сброса трафика', strategy_name=strategy_name)
                 return updated_user
@@ -818,14 +817,14 @@ class SubscriptionService:
         is_actually_active = is_subscription_live(user, subscription)
         if not is_actually_active:
             logger.info(
-                'Панель-юзер удалён из RemnaWave, подписка неактивна — пересоздание не требуется',
+                'Панель сообщила, что пользователь отсутствует в RemnaWave; подписка неактивна — пересоздание не выполнялось',
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
             )
             return None
 
         logger.warning(
-            '⚠️ Панель-юзер удалён из RemnaWave при активной подписке — пересоздаём',
+            '⚠️ Панель сообщила, что пользователь отсутствует в RemnaWave при активной подписке — пробуем пересоздать',
             subscription_id=subscription.id,
             user_id=subscription.user_id,
         )
@@ -1202,9 +1201,8 @@ class SubscriptionService:
                 await db.refresh(subscription)
                 await db.refresh(user)
                 logger.info(
-                    'Подписка успешно синхронизирована с RemnaWave. URL',
+                    'Подписка успешно синхронизирована с RemnaWave',
                     subscription_id=subscription.id,
-                    subscription_url=subscription.subscription_url,
                 )
                 return True, None
             logger.error('Не удалось синхронизировать подписку с RemnaWave', subscription_id=subscription.id)

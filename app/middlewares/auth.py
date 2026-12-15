@@ -13,6 +13,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 from app.config import settings
 from app.database.crud.user import get_user_by_telegram_id
 from app.database.database import AsyncSessionLocal
+from app.external.remnawave_api import RemnaWaveAPIError, is_user_not_found_error
 from app.services.remnawave_service import RemnaWaveService
 from app.states import RegistrationStates
 from app.utils.check_reg_process import is_registration_process
@@ -44,10 +45,28 @@ async def _refresh_remnawave_description(remnawave_id: int, description: str, te
             await patch_panel_account(api, user_id=remnawave_id, description=description)
         logger.info('✅ [Middleware] Описание пользователя обновлено в RemnaWave', telegram_id=telegram_id)
     except Exception as remnawave_error:
+        status_code = getattr(remnawave_error, 'status_code', None)
+        if isinstance(remnawave_error, RemnaWaveAPIError) and is_user_not_found_error(remnawave_error):
+            info_kwargs: dict[str, Any] = {
+                'telegram_id': telegram_id,
+                'remnawave_id': remnawave_id,
+            }
+            if status_code is not None:
+                info_kwargs['status_code'] = status_code
+            logger.info(
+                'ℹ️ [Middleware] Пользователь не найден в RemnaWave — описание не обновлено',
+                **info_kwargs,
+            )
+            return
+        error_kwargs: dict[str, Any] = {
+            'telegram_id': telegram_id,
+            'remnawave_error': remnawave_error,
+        }
+        if status_code is not None:
+            error_kwargs['status_code'] = status_code
         logger.error(
             '❌ [Middleware] Ошибка обновления описания пользователя в RemnaWave',
-            telegram_id=telegram_id,
-            remnawave_error=remnawave_error,
+            **error_kwargs,
         )
 
 

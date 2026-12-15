@@ -11,12 +11,13 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.config import settings
 from app.database.models import Base, Subscription, SubscriptionStatus, User
+from app.external.remnawave_api import RemnaWaveAPIError, UserStatus
 from app.services import panel_snapshot_cache
 from app.services.subscription_service import SubscriptionService
 from tests.fixtures.sqlite_memory import memory_session
@@ -248,3 +249,231 @@ async def test_default_path_still_checks_panel_user(monkeypatch):
 
     assert result == (True, None)
     api.get_user_by_id.assert_awaited_once_with(4242)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _boundary_api(*, update_error: Exception | None = None, created_status: UserStatus = UserStatus.ACTIVE):
+    created = SimpleNamespace(
+        id=9001,
+        short_uuid='newshort',
+        status=created_status,
+        subscription_url='https://panel.test/new',
+        happ_crypto_link=None,
+    )
+    return SimpleNamespace(
+        get_user_by_id=AsyncMock(return_value=None),
+        get_user_by_short_uuid=AsyncMock(return_value=None),
+        find_users_by_telegram_id=AsyncMock(return_value=[]),
+        find_users_by_email=AsyncMock(return_value=[]),
+        update_user=(
+            AsyncMock(side_effect=update_error) if update_error is not None else AsyncMock(return_value=created)
+        ),
+        create_user=AsyncMock(return_value=created),
+        reset_user_devices=AsyncMock(return_value=True),
+    )
+
+
+def _logged_events(logger: MagicMock) -> list[str]:
+    events = []
+    for method_name in ('debug', 'info', 'warning', 'error'):
+        for call in getattr(logger, method_name).call_args_list:
+            if call.args:
+                events.append(str(call.args[0]))
+    return events
+
+
+def _assert_recovery_result_logged(logger: MagicMock, expected_status: UserStatus) -> None:
+    info_calls = [call for call in logger.info.call_args_list if call.args]
+    create_calls = [call for call in info_calls if 'создан/обновлен' in str(call.args[0]).lower()]
+    assert len(create_calls) == 1
+    assert create_calls[0].kwargs.get('panel_status') == expected_status.value
+
+    sync_calls = [call for call in info_calls if 'синхронизирована' in str(call.args[0]).lower()]
+    assert len(sync_calls) == 1
+    assert 'url' not in str(sync_calls[0].args[0]).lower()
+    assert 'subscription_url' not in sync_calls[0].kwargs
+    assert 'panel_status' not in sync_calls[0].kwargs
+
+    # Статус результата пишется один раз — из подтверждённого ответа панели.
+    assert sum('panel_status' in call.kwargs for call in info_calls) == 1
+    logged = str([(call.args, call.kwargs) for call in info_calls])
+    assert 'https://panel.test/new' not in logged
+
+
+@pytest.mark.asyncio
+async def test_snapshot_expired_deleted_subscription_recreates_with_expired_and_original_date(monkeypatch):
+    _multi_tariff(monkeypatch, False)
+    now = datetime.now(UTC)
+    original_end = now - timedelta(days=5)
+    api = _boundary_api(
+        update_error=RemnaWaveAPIError('User not found', 404, {'errorCode': 'A025'}),
+        created_status=UserStatus.EXPIRED,
+    )
+    _patch_api(monkeypatch, api)
+    logger = MagicMock()
+    monkeypatch.setattr('app.services.subscription_service.logger', logger)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add(_user())
+        subscription = _subscription()
+        subscription.status = SubscriptionStatus.EXPIRED.value
+        subscription.end_date = original_end
+        db.add(subscription)
+        await db.commit()
+
+        result = await SubscriptionService().ensure_subscription_synced(
+            db,
+            subscription,
+            panel_user=None,
+            panel_user_loaded=True,
+        )
+        await db.refresh(subscription)
+        end_date_after = _as_utc(subscription.end_date)
+
+    assert result == (True, None)
+    api.update_user.assert_awaited_once()
+    api.create_user.assert_awaited_once()
+    create_kwargs = api.create_user.await_args.kwargs
+    assert create_kwargs['status'] is UserStatus.EXPIRED
+    assert _as_utc(create_kwargs['expire_at']) == original_end
+    assert end_date_after == original_end
+    events = _logged_events(logger)
+    assert not any('пересозда' in event.lower() and 'не требуется' in event.lower() for event in events)
+    assert not any('не пересозда' in event.lower() for event in events)
+    _assert_recovery_result_logged(logger, UserStatus.EXPIRED)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_active_deleted_subscription_recreates_active(monkeypatch):
+    _multi_tariff(monkeypatch, False)
+    api = _boundary_api(
+        update_error=RemnaWaveAPIError('User not found', 404, {'errorCode': 'A063'}),
+        created_status=UserStatus.ACTIVE,
+    )
+    _patch_api(monkeypatch, api)
+    logger = MagicMock()
+    monkeypatch.setattr('app.services.subscription_service.logger', logger)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add(_user())
+        subscription = _subscription()
+        db.add(subscription)
+        await db.commit()
+
+        result = await SubscriptionService().ensure_subscription_synced(
+            db,
+            subscription,
+            panel_user=None,
+            panel_user_loaded=True,
+        )
+
+    assert result == (True, None)
+    api.update_user.assert_awaited_once()
+    api.create_user.assert_awaited_once()
+    assert api.create_user.await_args.kwargs['status'] is UserStatus.ACTIVE
+    events = [event.lower() for event in _logged_events(logger)]
+    assert any('пробуем пересоздать' in event for event in events)
+    assert any('создан/обновлен' in event for event in events)
+    assert not any('не пересозда' in event for event in events)
+    _assert_recovery_result_logged(logger, UserStatus.ACTIVE)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_read_failure_does_not_create_panel_user(monkeypatch):
+    _multi_tariff(monkeypatch, False)
+    api = _boundary_api()
+    api.get_user_by_id = AsyncMock(side_effect=TimeoutError('panel down'))
+    _patch_api(monkeypatch, api)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add(_user())
+        subscription = _subscription()
+        db.add(subscription)
+        await db.commit()
+
+        result = await SubscriptionService().ensure_subscription_synced(
+            db,
+            subscription,
+            panel_user=None,
+            panel_user_loaded=False,
+        )
+        await db.refresh(subscription)
+        remnawave_id_after = subscription.remnawave_id
+
+    assert result == (True, None)
+    api.get_user_by_id.assert_awaited_once_with(4242)
+    api.update_user.assert_not_awaited()
+    api.create_user.assert_not_awaited()
+    assert remnawave_id_after == 4242
+
+
+@pytest.mark.asyncio
+async def test_linked_existing_panel_user_with_manual_extension_keeps_term(monkeypatch):
+    _multi_tariff(monkeypatch, False)
+    api_calls = _forbid_api(monkeypatch)
+    now = datetime.now(UTC)
+    db_end = now + timedelta(days=3)
+    manual_panel_end = now + timedelta(days=30)
+    panel_user = SimpleNamespace(id=4242, expire_at=manual_panel_end)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add(_user())
+        subscription = _subscription()
+        subscription.end_date = db_end
+        db.add(subscription)
+        await db.commit()
+
+        result = await SubscriptionService().ensure_subscription_synced(
+            db,
+            subscription,
+            panel_user=panel_user,
+            panel_user_loaded=True,
+        )
+        await db.refresh(subscription)
+        db_end_after = _as_utc(subscription.end_date)
+
+    assert result == (True, None)
+    assert api_calls == []
+    assert db_end_after == db_end
+    assert panel_user.expire_at == manual_panel_end
+
+
+@pytest.mark.asyncio
+async def test_update_logs_only_confirmed_panel_status(monkeypatch):
+    monkeypatch.setattr(settings, 'MULTI_TARIFF_ENABLED', False)
+    monkeypatch.setattr(settings, 'SALES_MODE', 'classic')
+    monkeypatch.setattr(
+        'app.services.subscription_service.get_user_by_id',
+        AsyncMock(return_value=_user()),
+    )
+    monkeypatch.setattr(
+        'app.services.subscription_service.resolve_hwid_device_limit_for_payload',
+        lambda _subscription: None,
+    )
+    api = _boundary_api()
+    api.update_user = AsyncMock(
+        return_value=SimpleNamespace(
+            subscription_url='https://panel.test/u',
+            happ_crypto_link=None,
+            status=UserStatus.EXPIRED,
+        )
+    )
+    _patch_api(monkeypatch, api)
+    db = AsyncMock()
+    db.execute.return_value.first = MagicMock(return_value=None)
+    logger = MagicMock()
+    monkeypatch.setattr('app.services.subscription_service.logger', logger)
+
+    result = await SubscriptionService().update_remnawave_user(db, _subscription())
+
+    assert result is not None
+    status_events = [
+        call for call in logger.info.call_args_list if call.args and 'пользовател' in str(call.args[0]).lower()
+    ]
+    assert status_events
+    logged_status = status_events[-1].kwargs.get('panel_status', status_events[-1].kwargs.get('status'))
+    assert logged_status in (UserStatus.EXPIRED, UserStatus.EXPIRED.value)
+    assert status_events[-1].kwargs.get('status_text') is None
