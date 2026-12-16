@@ -98,6 +98,8 @@ def _enable_days_only_notifications(monkeypatch) -> None:
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS', None)
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', None)
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS', 30)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    monkeypatch.setattr(settings, 'TRIAL_DURATION_DAYS', 3)
     monkeypatch.setattr(referral_contest_service, 'on_referral_registration', AsyncMock())
 
 
@@ -116,13 +118,14 @@ async def test_trial_used_referee_gets_no_trial_bonus_promise(monkeypatch):
         referee_call, referrer_call = bot.send_message.await_args_list
         welcome = referee_call.args[1]
         assert 'Добро пожаловать' in welcome
-        assert 'пробному периоду' not in welcome
+        assert 'пробного периода' not in welcome
         assert '+3 дня' not in welcome
 
         # Триал — ещё не покупка: обещание за первую оплату остаётся в силе.
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert '+7 дней' in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'Оставшиеся дни' in inviter
+        assert 'до <b>7 дней</b>' in inviter
 
 
 @pytest.mark.asyncio
@@ -151,12 +154,12 @@ async def test_already_paid_referee_gets_no_first_purchase_promise(monkeypatch):
         referee_call, referrer_call = bot.send_message.await_args_list
         welcome = referee_call.args[1]
         assert 'Добро пожаловать' in welcome
-        assert 'пробному периоду' not in welcome
+        assert 'пробного периода' not in welcome
 
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert 'Когда он впервые купит' not in inviter
-        assert '+7 дней' not in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'Оставшиеся дни' not in inviter
+        assert 'до <b>7 дней</b>' not in inviter
 
 
 @pytest.mark.asyncio
@@ -184,9 +187,9 @@ async def test_daily_only_payer_keeps_first_purchase_promise(monkeypatch):
 
         _, referrer_call = bot.send_message.await_args_list
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert 'Когда он впервые купит' in inviter
-        assert '+7 дней' in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'Оставшиеся дни' in inviter
+        assert 'до <b>7 дней</b>' in inviter
         assert await has_first_purchase_marker(db, 2) is False
 
 
@@ -221,8 +224,8 @@ async def test_retroactive_attach_of_paid_user_promises_nothing_and_writes_marke
         assert attached == 1
         _, referrer_call = bot.send_message.await_args_list
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert 'Когда он впервые купит' not in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'Оставшиеся дни' not in inviter
         # Маркер записан сразу после сообщений — бонус действительно не придёт.
         assert await has_first_purchase_marker(db, 2) is True
 
@@ -240,8 +243,8 @@ async def test_new_user_still_gets_both_promises(monkeypatch):
         assert await process_referral_registration(db, 2, 1, bot) is True
 
         referee_call, referrer_call = bot.send_message.await_args_list
-        assert '+3 дня' in referee_call.args[1]
-        assert '+7 дней' in referrer_call.args[1]
+        assert 'пробного периода вместо 3' in referee_call.args[1]
+        assert 'до <b>7 дней</b>' in referrer_call.args[1]
 
 
 @pytest.mark.asyncio
@@ -263,8 +266,8 @@ async def test_gift_subscription_keeps_first_purchase_promise(monkeypatch):
 
         _, referrer_call = bot.send_message.await_args_list
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert '+7 дней' in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'до <b>7 дней</b>' in inviter
 
 
 @pytest.mark.asyncio
@@ -281,10 +284,11 @@ async def test_zero_first_purchase_bonus_sends_no_purchase_promise(monkeypatch):
         assert await process_referral_registration(db, 2, 1, bot) is True
 
         referee_call, referrer_call = bot.send_message.await_args_list
-        assert '+3 дня' in referee_call.args[1]
+        assert 'пробного периода' in referee_call.args[1]
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert 'Когда он впервые купит' not in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'Оставшиеся дни' not in inviter
+        assert 'до <b>3 дней</b>' in inviter
         assert '+0' not in inviter
 
 
@@ -302,8 +306,7 @@ async def test_disabled_program_sends_no_purchase_promise(monkeypatch):
         assert await process_referral_registration(db, 2, 1, bot) is True
 
         referee_call, referrer_call = bot.send_message.await_args_list
-        assert 'пробному периоду' not in referee_call.args[1]
+        assert 'пробного периода' not in referee_call.args[1]
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
-        assert 'Когда он впервые купит' not in inviter
-        assert '+7 дней' not in inviter
+        assert 'Друг присоединился' in inviter
+        assert 'до <b>7 дней</b>' not in inviter

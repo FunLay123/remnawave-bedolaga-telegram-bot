@@ -13,11 +13,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import structlog
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -35,6 +36,7 @@ from app.database.models import (
     User,
 )
 from app.services.referral_reward_service import (
+    REASON_CONNECTION_BONUS,
     REASON_FIRST_PURCHASE,
     REASON_FIRST_PURCHASE_REFEREE,
     REASON_FIRST_PURCHASE_REGISTERED,
@@ -418,6 +420,10 @@ class FirstPurchaseResult:
     referrer_id: int | None = None
     referee_subscription_id: int | None = None
     referrer_subscription_id: int | None = None
+    #: Фактический аванс за подключение, уже выданный пригласившему за этого
+    #: друга до покупки. Нужен уведомлению №8, чтобы назвать остаток и итог,
+    #: а не предполагаемый максимум.
+    referrer_advance_days: int = 0
 
 
 async def _lock_user(db: AsyncSession, user_id: int) -> User | None:
@@ -507,7 +513,185 @@ async def _lock_referrer_target(db: AsyncSession, referrer_id: int) -> Subscript
     return candidates[0]
 
 
+# ---------------------------------------------------------------------------
+# Общий бонус пригласившему за одного друга.
+#
+# Подключение и первая покупка — не два независимых подарка, а один общий
+# бонус: аванс за подключение и остаток за покупку в сумме не превышают
+# настроенную награду пригласившего. Считаются ФАКТИЧЕСКИ выданные дни за всё
+# время по этой паре, поэтому старое подключение на 3 дня уменьшает остаток за
+# покупку до 7. Прошлые строки только читаются: пересчёта и переписывания
+# старых наград нет.
+# ---------------------------------------------------------------------------
+
+#: Причины, из которых складывается бонус пригласившему за пару. Маркер
+#: первой покупки сюда не входит: он принадлежит приглашённому, хранит
+#: ``days_granted=0`` и наградой не является.
+PAIR_REFERRER_REASONS = (REASON_CONNECTION_BONUS, REASON_FIRST_PURCHASE)
+
+
+def get_pair_referrer_target_days() -> int:
+    """Потолок бонуса пригласившему за одного друга.
+
+    ``0`` — награда за первую покупку выключена. Это не «потолок ноль»:
+    подключение в таком случае остаётся самостоятельным бонусом и платится
+    по собственной настройке.
+    """
+    return int(settings.get_referral_first_purchase_referrer_days())
+
+
+def _is_sqlite_session(db: AsyncSession) -> bool:
+    """Диалект сессии — SQLite. Ошибки определения трактуются как «нет»."""
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return False
+    return getattr(getattr(bind, 'dialect', None), 'name', None) == 'sqlite'
+
+
+async def lock_referral_pair(db: AsyncSession, *, referee_id: int, referrer_id: int) -> bool:
+    """Заблокировать пару для решения о награде.
+
+    Порядок ``referee → referrer`` одинаков здесь и в бонусе за подключение.
+    Оба сервиса читают «сколько уже выдано за этого друга» под одним локом,
+    поэтому параллельные подключение и покупка не могут сложиться в двойную
+    награду. Разный порядок дал бы взаимную блокировку. ``False`` — одной из
+    сторон уже нет в базе.
+
+    PostgreSQL: ``FOR UPDATE`` на обеих строках сериализует процессы, лишних
+    записей нет.
+
+    SQLite: ``FOR UPDATE`` игнорируется, поэтому перед чтением выполняется
+    no-op ``UPDATE`` строки пригласившего. Это первая запись транзакции:
+    в WAL она берёт writer-lock до снимка чтения, и второй процесс ждёт
+    коммита первого, а затем видит уже выданные дни. ``updated_at``
+    присваивается сам себе, данные строки не меняются. Вызывать разрешено
+    после коммита покупки: ``rollback`` здесь закрывает только читательскую
+    транзакцию и ничего не теряет.
+    """
+    if _is_sqlite_session(db):
+        try:
+            await db.rollback()
+        except Exception as error:  # pragma: no cover - defensive logging
+            logger.warning('Referral pair lock: SQLite rollback failed', error=str(error))
+            return False
+        await db.execute(
+            update(User)
+            .where(User.id == referrer_id)
+            .values(updated_at=User.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    for user_id in (referee_id, referrer_id):
+        if await _lock_user(db, user_id) is None:
+            return False
+    return True
+
+
+class _RefereeRewardLocks:
+    """Process-local locks for pair reward decisions, keyed by referee.
+
+    ``referee_id`` identifies the pair for both reward paths. Zero keys are
+    removed as soon as nobody waits, so long-running bots do not accumulate a
+    lock per referred user.
+    """
+
+    def __init__(self) -> None:
+        self._guard = asyncio.Lock()
+        self._locks: dict[int, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def hold(self, referee_id: int):
+        async with self._guard:
+            lock, users = self._locks.get(referee_id, (asyncio.Lock(), 0))
+            self._locks[referee_id] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            async with self._guard:
+                current_lock, users = self._locks[referee_id]
+                if users <= 1 and not current_lock.locked():
+                    self._locks.pop(referee_id, None)
+                else:
+                    self._locks[referee_id] = (current_lock, users - 1)
+
+
+_referee_reward_locks = _RefereeRewardLocks()
+
+
+@asynccontextmanager
+async def pair_reward_guard(referee_id: int):
+    """Serialize one pair's reward decision inside this process.
+
+    DB row locks cover multiple processes on PostgreSQL. This guard covers
+    coroutines of one process and SQLite, where ``FOR UPDATE`` is a no-op; it
+    also keeps the concurrency test from needing retries.
+    """
+    async with _referee_reward_locks.hold(referee_id):
+        yield
+
+
+async def get_referrer_pair_days(db: AsyncSession, *, referrer_id: int, referee_id: int) -> int:
+    """Сколько дней пригласивший уже фактически получил за этого друга.
+
+    За всё время и по обеим причинам: окно бонуса за подключение (14 дней)
+    здесь не применяется, иначе старое подключение за пределами окна снова
+    оплачивалось бы покупкой. Строки только читаются.
+    """
+    total = (
+        await db.execute(
+            select(func.coalesce(func.sum(ReferralEarning.days_granted), 0)).where(
+                ReferralEarning.user_id == referrer_id,
+                ReferralEarning.referral_id == referee_id,
+                ReferralEarning.reason.in_(PAIR_REFERRER_REASONS),
+            )
+        )
+    ).scalar_one()
+    return int(total or 0)
+
+
+async def get_referrer_connection_days(db: AsyncSession, *, referrer_id: int, referee_id: int) -> int:
+    """Фактический аванс за подключение этого друга (только эта причина)."""
+    total = (
+        await db.execute(
+            select(func.coalesce(func.sum(ReferralEarning.days_granted), 0)).where(
+                ReferralEarning.user_id == referrer_id,
+                ReferralEarning.referral_id == referee_id,
+                ReferralEarning.reason == REASON_CONNECTION_BONUS,
+            )
+        )
+    ).scalar_one()
+    return int(total or 0)
+
+
 async def register_first_purchase(
+    db: AsyncSession,
+    *,
+    referee_id: int,
+    subscription_id: int,
+    duration_days: int,
+    paid_amount_kopeks: int,
+    source: str,
+) -> FirstPurchaseResult:
+    """Учесть первую оплаченную покупку приглашённого и выдать дни.
+
+    Пара сериализуется локом процесса :func:`pair_reward_guard`: SQLite не
+    умеет ``FOR UPDATE``, а гонка подключения и покупки за одну пару не должна
+    складываться в двойную награду. В PostgreSQL межпроцессную защиту дают
+    блокировки строк в :func:`lock_referral_pair`.
+    """
+    async with pair_reward_guard(referee_id):
+        return await _register_first_purchase_locked(
+            db,
+            referee_id=referee_id,
+            subscription_id=subscription_id,
+            duration_days=duration_days,
+            paid_amount_kopeks=paid_amount_kopeks,
+            source=source,
+        )
+
+
+async def _register_first_purchase_locked(
     db: AsyncSession,
     *,
     referee_id: int,
@@ -576,9 +760,8 @@ async def register_first_purchase(
     # Обе стороны пары блокируются до проверки маркера: иначе параллельные
     # покупки одного реферала обе увидели бы маркер отсутствующим и выдали бы
     # награду дважды.
-    for user_id in sorted({referee_id, referrer_id}):
-        if await _lock_user(db, user_id) is None:
-            return FirstPurchaseResult(status='skipped')
+    if not await lock_referral_pair(db, referee_id=referee_id, referrer_id=referrer_id):
+        return FirstPurchaseResult(status='skipped')
 
     if await has_first_purchase_marker(db, referee_id):
         return FirstPurchaseResult(
@@ -622,7 +805,28 @@ async def register_first_purchase(
 
     # Бонусы сторон независимы: 0 у одной стороны не отменяет другую.
     referee_bonus = settings.get_referral_first_purchase_referee_days()
-    referrer_bonus = settings.get_referral_first_purchase_referrer_days()
+    # Потолок пригласившего — сумма за друга, а не за покупку. Аванс за
+    # подключение уже фактически выдан и вычитается здесь, чтобы пара не
+    # получила больше настроенной награды. У приглашённого своя настройка и
+    # свой потолок: его полная награда от этого расчёта не зависит.
+    referrer_target_days = get_pair_referrer_target_days()
+    referrer_bonus = referrer_target_days
+    pair_already_granted = 0
+    referrer_advance_days = 0
+    if referrer_bonus > 0:
+        pair_already_granted = await get_referrer_pair_days(
+            db,
+            referrer_id=referrer_id,
+            referee_id=referee_id,
+        )
+        # Фактический аванс за подключение: №8 называет с ним остаток и итог,
+        # а не предполагаемый максимум.
+        referrer_advance_days = await get_referrer_connection_days(
+            db,
+            referrer_id=referrer_id,
+            referee_id=referee_id,
+        )
+        referrer_bonus = max(0, referrer_bonus - pair_already_granted)
     extended_referee: Subscription | None = None
     extended_referrer: Subscription | None = None
     referee_days = 0
@@ -661,6 +865,7 @@ async def register_first_purchase(
                 referee_id=referee_id,
                 referrer_id=referrer_id,
                 referee_subscription_id=referee_subscription_id,
+                referrer_advance_days=referrer_advance_days,
             )
 
         if referee_bonus <= 0 and referrer_bonus <= 0:
@@ -682,6 +887,7 @@ async def register_first_purchase(
                 referee_id=referee_id,
                 referrer_id=referrer_id,
                 referee_subscription_id=referee_subscription_id,
+                referrer_advance_days=referrer_advance_days,
             )
 
         if referee_bonus > 0:
@@ -760,6 +966,8 @@ async def register_first_purchase(
         duration_days=duration_days,
         referee_days=referee_days,
         referrer_days=referrer_days,
+        referrer_target_days=referrer_target_days,
+        pair_already_granted=pair_already_granted,
         source=source,
     )
     return FirstPurchaseResult(
@@ -770,6 +978,7 @@ async def register_first_purchase(
         referrer_id=referrer_id,
         referee_subscription_id=referee_subscription_id,
         referrer_subscription_id=referrer_subscription_id,
+        referrer_advance_days=referrer_advance_days,
     )
 
 
@@ -781,6 +990,7 @@ async def register_first_purchase_after_purchase(
     paid_amount_kopeks: int,
     source: str,
     bot=None,
+    notify_referee: bool = True,
 ) -> FirstPurchaseResult:
     """Учесть покупку в отдельной сессии и выполнить пост-коммит эффекты.
 
@@ -788,6 +998,10 @@ async def register_first_purchase_after_purchase(
     своей, и награда не должна ни зависеть от её состояния, ни откатывать её.
     Исключения здесь только логируются: сбой реферальной награды не должен
     превращать успешную оплату в ошибку для пользователя.
+
+    ``notify_referee=False`` — у покупателя есть явный владелец сообщения
+    (объединённый чек). Отключается только отдельное №9: синхронизация,
+    Lava, уведомление пригласившему и запись устройств остаются.
     """
     from app.database.database import AsyncSessionLocal
 
@@ -816,7 +1030,7 @@ async def register_first_purchase_after_purchase(
         # Побочные эффекты — уже после коммита награды. Их сбой (панель, Lava,
         # телеграм) не имеет права превратить успешную покупку в ошибку.
         try:
-            await _post_commit_effects(result, referee_id, bot=bot)
+            await _post_commit_effects(result, referee_id, bot=bot, notify_referee=notify_referee)
         except Exception as error:
             logger.error(
                 'Failed to run referral first purchase post-commit effects',
@@ -1032,6 +1246,7 @@ async def _post_commit_effects(
     referee_id: int,
     *,
     bot=None,
+    notify_referee: bool = True,
 ) -> None:
     """Побочные эффекты после коммита награды: панель, Lava, уведомления.
 
@@ -1039,6 +1254,10 @@ async def _post_commit_effects(
     (``registered``) дни не выдавал, поэтому не должен ни синхронизировать
     подписки, ни сдвигать расписание списания Lava — иначе короткая покупка
     молча сдвинула бы пользователю платёж, который никто не продлевал.
+
+    ``notify_referee=False`` убирает только отдельное №9 — чек покупателя уже
+    содержит награду. №8 пригласившему, синхронизация и Lava не зависят от
+    этого флага.
     """
     from app.database.database import AsyncSessionLocal
     from app.database.models import Subscription
@@ -1120,37 +1339,44 @@ async def _post_commit_effects(
         )
         return
 
-    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    from aiogram.types import InlineKeyboardMarkup
 
     from app.database.crud.user import get_user_by_id
-    from app.localization.texts import get_texts
-    from app.utils.miniapp_buttons import strip_leading_emoji
-    from app.utils.pricing_utils import _pluralize_days_ru
+    from app.utils.referral_ui import (
+        ICON_HOME_ID,
+        ICON_INVITE_BUTTON_ID,
+        ICON_SUBSCRIPTION_ID,
+        build_referee_purchase_notice,
+        build_referrer_purchase_notice,
+        notification_button,
+    )
 
     async with AsyncSessionLocal() as db:
-        referee = await get_user_by_id(db, referee_id)
-        if referee is not None and referee.telegram_id:
-            texts = get_texts(referee.language)
-            if result.referee_days:
-                referee_days_text = f'{result.referee_days} {_pluralize_days_ru(result.referee_days)}'
+        if notify_referee and result.referee_days:
+            referee = await get_user_by_id(db, referee_id)
+            if referee is not None and referee.telegram_id:
                 try:
                     await bot.send_message(
                         chat_id=referee.telegram_id,
-                        text=(
-                            '<tg-emoji emoji-id="5235695112419303615">🎁</tg-emoji> '
-                            f'<b>Вам +{referee_days_text}</b>\n\n'
-                            'За первую покупку по приглашению.'
-                        ),
+                        text=build_referee_purchase_notice(result.referee_days),
+                        parse_mode='HTML',
                         reply_markup=InlineKeyboardMarkup(
                             inline_keyboard=[
                                 [
-                                    InlineKeyboardButton(
-                                        text=strip_leading_emoji(texts.t('MY_SUBSCRIPTION_BUTTON', 'Моя подписка')),
-                                        callback_data='menu_subscription',
-                                        icon_custom_emoji_id='5314310000531766389',
-                                        style='primary',
+                                    notification_button(
+                                        'Пригласить друга',
+                                        'menu_referrals',
+                                        ICON_INVITE_BUTTON_ID,
+                                        primary=True,
                                     )
-                                ]
+                                ],
+                                [
+                                    notification_button(
+                                        'Моя подписка',
+                                        'menu_subscription',
+                                        ICON_SUBSCRIPTION_ID,
+                                    )
+                                ],
                             ]
                         ),
                     )
@@ -1159,27 +1385,27 @@ async def _post_commit_effects(
 
         if result.referrer_days and result.referrer_id:
             referrer = await get_user_by_id(db, result.referrer_id)
-            if referrer and referrer.telegram_id:
-                texts = get_texts(referrer.language)
-                referrer_days_text = f'{result.referrer_days} {_pluralize_days_ru(result.referrer_days)}'
+            referrer_message = build_referrer_purchase_notice(
+                result.referrer_days,
+                advance_days=result.referrer_advance_days,
+            )
+            if referrer and referrer.telegram_id and referrer_message:
                 try:
                     await bot.send_message(
                         chat_id=referrer.telegram_id,
-                        text=(
-                            '<tg-emoji emoji-id="5235695112419303615">🎉</tg-emoji> '
-                            '<b>Друг купил подписку</b>\n\n'
-                            f'Вам +{referrer_days_text} к текущей подписке.'
-                        ),
+                        text=referrer_message,
+                        parse_mode='HTML',
                         reply_markup=InlineKeyboardMarkup(
                             inline_keyboard=[
                                 [
-                                    InlineKeyboardButton(
-                                        text=strip_leading_emoji(texts.t('MAIN_MENU_BUTTON', 'Главное меню')),
-                                        callback_data='back_to_menu',
-                                        icon_custom_emoji_id='5314310000531766389',
-                                        style='primary',
+                                    notification_button(
+                                        'Пригласить ещё друга',
+                                        'menu_referrals',
+                                        ICON_INVITE_BUTTON_ID,
+                                        primary=True,
                                     )
-                                ]
+                                ],
+                                [notification_button('Главное меню', 'back_to_menu', ICON_HOME_ID)],
                             ]
                         ),
                     )

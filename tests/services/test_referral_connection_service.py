@@ -33,6 +33,7 @@ from app.services.referral_connection_service import (
 )
 from app.services.referral_reward_service import (
     REASON_CONNECTION_BONUS,
+    REASON_FIRST_PURCHASE_REGISTERED,
     REASON_REGISTRATION_DAYS_ONLY,
 )
 from app.services.remnawave_retry_queue import remnawave_retry_queue
@@ -756,7 +757,127 @@ async def test_referrer_push_text(monkeypatch):
 
     assert 'Друг подключился' in captured['message']
     assert 'к VPN' not in captured['message']
-    assert 'Вам +3 дня' in captured['message']
+    assert 'Ваша подписка продлена на <b>3 дня</b>.' in captured['message']
+    assert 'Получите ещё' not in captured['message']
+
+
+@pytest.mark.asyncio
+async def test_referrer_push_offers_remaining_purchase_days(monkeypatch):
+    """В №7 остаток за первую покупку считается от фактически выданного аванса."""
+    captured: dict[str, Any] = {}
+
+    async def fake_send(bot, telegram_id, message, **kwargs):
+        captured['message'] = message
+
+    import app.services.referral_service as referral_service_module
+
+    monkeypatch.setattr(referral_service_module, 'send_referral_notification', fake_send)
+
+    service = ReferralConnectionService()
+    await service._notify_referrer(
+        referrer=SimpleNamespace(telegram_id=1001),
+        days=3,
+        bot=object(),
+        remaining_days=7,
+    )
+
+    assert 'Получите ещё <b>7 дней</b>, когда друг впервые оплатит подписку от 30 дней.' in captured['message']
+
+
+@pytest.mark.asyncio
+async def test_post_commit_computes_remaining_days_after_advance(monkeypatch, tmp_path):
+    """№7 показывает остаток до цели, а не предполагаемый максимум."""
+    _pin_settings(monkeypatch)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        now = datetime.now(UTC)
+        async with maker() as db:
+            db.add(_bonus_row(1, 2, days=3, created_at=now))
+            await db.commit()
+        service = _service(maker)
+        notify = AsyncMock()
+        monkeypatch.setattr(service, '_notify_referrer', notify)
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', _ok_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', AsyncMock())
+
+        await service._post_commit_reward_effects(
+            referrer_id=1,
+            subscription_id=11,
+            days=3,
+            referee_id=2,
+            bot=object(),
+        )
+
+        notify.assert_awaited_once()
+        assert notify.await_args.kwargs['days'] == 3
+        assert notify.await_args.kwargs['remaining_days'] == 7
+
+
+@pytest.mark.asyncio
+async def test_post_commit_without_remainder_has_no_purchase_line(monkeypatch, tmp_path):
+    _pin_settings(monkeypatch)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 0)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        service = _service(maker)
+        notify = AsyncMock()
+        monkeypatch.setattr(service, '_notify_referrer', notify)
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', _ok_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', AsyncMock())
+
+        await service._post_commit_reward_effects(
+            referrer_id=1,
+            subscription_id=11,
+            days=3,
+            referee_id=2,
+            bot=object(),
+        )
+
+        notify.assert_awaited_once()
+        assert notify.await_args.kwargs['remaining_days'] == 0
+
+
+@pytest.mark.asyncio
+async def test_post_commit_with_used_first_purchase_marker_does_not_promise_remainder(monkeypatch, tmp_path):
+    """Короткая покупка уже сожгла маркер: остаток за покупку не появится."""
+    _pin_settings(monkeypatch)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    async with _database(monkeypatch, tmp_path) as maker:
+        await _seed_pair(maker)
+        now = datetime.now(UTC)
+        async with maker() as db:
+            db.add(
+                ReferralEarning(
+                    user_id=2,
+                    referral_id=1,
+                    amount_kopeks=0,
+                    reason=REASON_FIRST_PURCHASE_REGISTERED,
+                    reward_type=ReferralRewardType.DAYS.value,
+                    level=1,
+                    days_granted=0,
+                    created_at=now,
+                )
+            )
+            await db.commit()
+        service = _service(maker)
+        notify = AsyncMock()
+        monkeypatch.setattr(service, '_notify_referrer', notify)
+        monkeypatch.setattr(SubscriptionService, 'sync_remnawave_user', _ok_sync)
+        monkeypatch.setattr(lava_module, 'shift_lava_next_charge_after_manual_extension', AsyncMock())
+
+        await service._post_commit_reward_effects(
+            referrer_id=1,
+            subscription_id=11,
+            days=3,
+            referee_id=2,
+            bot=object(),
+        )
+
+        notify.assert_awaited_once()
+        assert notify.await_args.kwargs['days'] == 3
+        assert notify.await_args.kwargs['remaining_days'] == 0
 
 
 @pytest.mark.asyncio

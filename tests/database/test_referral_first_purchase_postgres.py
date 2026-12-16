@@ -12,6 +12,7 @@ DSN, совпавший с боевым ``DATABASE_URL``, отвергается
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -253,3 +254,182 @@ async def test_concurrent_already_paid_marker_created_once(monkeypatch):
             assert markers[0].referral_id == 1
         finally:
             await engine.dispose()
+
+
+class _PairPanelUser:
+    def __init__(self, first_connected_at: datetime | None) -> None:
+        self.first_connected_at = first_connected_at
+
+
+class _PairPanelApi:
+    """Минимальная панель: подключение и HWID, без сети."""
+
+    def __init__(self, connected_at: datetime) -> None:
+        self._connected_at = connected_at
+
+    async def get_user_by_id(self, panel_user_id: int) -> _PairPanelUser | None:
+        return _PairPanelUser(self._connected_at)
+
+    async def get_user_devices_all(self, panel_user_id: int) -> dict[str, list[dict[str, str]]]:
+        return {'devices': [{'hwid': f'device-{panel_user_id}'}]}
+
+    async def get_subscription_request_history(self, panel_user_id: int) -> dict[str, object]:
+        return {'total': 0, 'records': []}
+
+
+class _PairPanelClient:
+    def __init__(self, api: _PairPanelApi) -> None:
+        self._api = api
+
+    async def __aenter__(self) -> _PairPanelApi:
+        return self._api
+
+    async def __aexit__(self, *args: object) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_concurrent_connection_and_purchase_share_one_pair_reward(monkeypatch):
+    """Подключение и покупка одновременно: пара получает 10, а не 13.
+
+    Проверка идёт на настоящем PostgreSQL, поэтому process-local guard
+    отключается: иначе он сериализовал бы корутины и настоящие row locks
+    пары не проверялись бы вовсе. Без базы тест пропускается по принятому
+    шаблону (``REQUIRE_POSTGRES_TESTS=1`` превращает пропуск в падение).
+    """
+    from unittest.mock import AsyncMock
+
+    import app.services.referral_connection_service as connection_module
+    import app.services.referral_purchase_service as purchase_module
+    from app.database.models import ReferralConnectionEvent, ReferralEarning, ReferralRewardType
+    from app.services.referral_connection_service import ReferralConnectionService
+    from app.services.referral_reward_service import (
+        REASON_CONNECTION_BONUS,
+        REASON_FIRST_PURCHASE,
+        REASON_FIRST_PURCHASE_REFEREE,
+        REASON_FIRST_PURCHASE_REGISTERED,
+        REASON_REGISTRATION_DAYS_ONLY,
+    )
+
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_WINDOW_DAYS', 14)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CAP_DAYS', 15)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_EXPIRY_DAYS', 30)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_REQUIRE_HWID', True)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_CLOCK_SKEW_SECONDS', 60)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS', 30)
+    now = datetime.now(UTC)
+    connected_at = now - timedelta(hours=1)
+
+    with real_asyncpg():
+        engine = create_async_engine(_concurrency_dsn(), poolclass=NullPool)
+    maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+
+        async with maker() as db:
+            db.add_all(
+                [
+                    User(id=1, telegram_id=1001, first_name='R', language='ru', balance_kopeks=0, remnawave_id=100),
+                    User(
+                        id=2,
+                        telegram_id=1002,
+                        first_name='F',
+                        language='ru',
+                        balance_kopeks=0,
+                        referred_by_id=1,
+                        remnawave_id=200,
+                    ),
+                    Subscription(
+                        id=10,
+                        user_id=2,
+                        remnawave_short_id='pg-pair-referee',
+                        status=SubscriptionStatus.ACTIVE.value,
+                        is_trial=False,
+                        start_date=now - timedelta(days=1),
+                        end_date=now + timedelta(days=30),
+                        traffic_limit_gb=100,
+                        device_limit=1,
+                    ),
+                    Subscription(
+                        id=11,
+                        user_id=1,
+                        remnawave_short_id='pg-pair-referrer',
+                        status=SubscriptionStatus.ACTIVE.value,
+                        is_trial=False,
+                        start_date=now - timedelta(days=1),
+                        end_date=now + timedelta(days=30),
+                        traffic_limit_gb=100,
+                        device_limit=1,
+                    ),
+                    ReferralEarning(
+                        user_id=1,
+                        referral_id=2,
+                        amount_kopeks=0,
+                        reason=REASON_REGISTRATION_DAYS_ONLY,
+                        reward_type=ReferralRewardType.DAYS.value,
+                        level=1,
+                        days_granted=0,
+                        created_at=connected_at - timedelta(days=1),
+                    ),
+                ]
+            )
+            await db.commit()
+
+        api = _PairPanelApi(connected_at)
+
+        @asynccontextmanager
+        async def no_process_guard(referee_id: int):
+            yield
+
+        monkeypatch.setattr(purchase_module, 'pair_reward_guard', no_process_guard)
+        monkeypatch.setattr(connection_module, 'pair_reward_guard', no_process_guard)
+
+        service = ReferralConnectionService(
+            session_factory=maker,
+            panel_client_factory=lambda: _PairPanelClient(api),
+        )
+        monkeypatch.setattr(service, '_post_commit_reward_effects', AsyncMock())
+
+        async def purchase_call():
+            async with maker() as db:
+                return await register_first_purchase(
+                    db,
+                    referee_id=2,
+                    subscription_id=10,
+                    duration_days=90,
+                    paid_amount_kopeks=19_900,
+                    source='pg-pair-test',
+                )
+
+        connection_result, purchase_result = await asyncio.gather(
+            service.process_first_connection(2, source='pg-pair-test'),
+            purchase_call(),
+        )
+
+        async with maker() as db:
+            rows = (await db.execute(select(ReferralEarning))).scalars().all()
+            events = (await db.execute(select(ReferralConnectionEvent))).scalars().all()
+
+        connection_days = sum(row.days_granted for row in rows if row.reason == REASON_CONNECTION_BONUS)
+        purchase_days = sum(row.days_granted for row in rows if row.reason == REASON_FIRST_PURCHASE)
+        referee_days = sum(row.days_granted for row in rows if row.reason == REASON_FIRST_PURCHASE_REFEREE)
+        markers = [row for row in rows if row.reason == REASON_FIRST_PURCHASE_REGISTERED]
+
+        assert connection_result.status in {'rewarded', 'pair_covered'}
+        assert purchase_result.status == 'rewarded'
+        assert (connection_days, purchase_days) in {(3, 7), (0, 10)}
+        assert connection_days + purchase_days == 10
+        assert referee_days == 10
+        assert len(markers) == 1
+        assert len(events) == 1
+    finally:
+        await engine.dispose()

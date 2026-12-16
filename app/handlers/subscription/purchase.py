@@ -1410,6 +1410,8 @@ async def activate_trial(
                     build_days_only_referral_screen,
                     ensure_subscriptions_loaded,
                     is_trial_available_for_referral,
+                    load_connection_bonus,
+                    resolve_trial_base_days,
                 )
                 from app.utils.user_utils import get_user_referral_summary
 
@@ -1427,6 +1429,13 @@ async def activate_trial(
                     summary=summary,
                     bot_referral_link=link,
                     trial_available=is_trial_available_for_referral(db_user),
+                    # Статистика лимита — как при обычном входе в №2: без неё
+                    # восстановленный экран терял блок прогресса. Сбой хелпера
+                    # даёт None, а не ошибку перерисовки.
+                    connection_bonus=await load_connection_bonus(db, db_user.id),
+                    # Триал только что выдан: базу берём по тарифу, чтобы экран
+                    # не обещал другу срок из устаревшей настройки.
+                    trial_base_days=await resolve_trial_base_days(db, db_user),
                 )
                 # force_text: экран партнёрки текстовый, иначе в режиме логотипа
                 # пользователь останется на старом фото без ссылки.

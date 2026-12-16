@@ -810,7 +810,7 @@ def get_main_menu_keyboard(
         keyboard.append(
             [
                 InlineKeyboardButton(
-                    text='Партнёрка',
+                    text='Пригласить друга',
                     callback_data='menu_referrals',
                     icon_custom_emoji_id='5343636681473935403',
                 )

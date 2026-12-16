@@ -998,9 +998,20 @@ class MiniAppSubscriptionPurchaseService:
         db: AsyncSession,
         context: PurchaseOptionsContext,
         pricing: PurchasePricingResult,
+        *,
+        bot=None,
+        notify_referee: bool = True,
+        allow_stale_result: bool = False,
     ) -> dict[str, Any]:
         try:
-            return await self._submit_purchase(db, context, pricing)
+            return await self._submit_purchase(
+                db,
+                context,
+                pricing,
+                bot=bot,
+                notify_referee=notify_referee,
+                allow_stale_result=allow_stale_result,
+            )
         except Exception:
             # A failure after the flushed debit must leave no pending charge.
             # A rollback after an already committed purchase is a no-op.
@@ -1012,6 +1023,10 @@ class MiniAppSubscriptionPurchaseService:
         db: AsyncSession,
         context: PurchaseOptionsContext,
         pricing: PurchasePricingResult,
+        *,
+        bot=None,
+        notify_referee: bool = True,
+        allow_stale_result: bool = False,
     ) -> dict[str, Any]:
         user = context.user
         texts = get_texts(getattr(user, 'language', None))
@@ -1304,16 +1319,31 @@ class MiniAppSubscriptionPurchaseService:
 
         from app.services.referral_purchase_service import register_first_purchase_after_purchase
 
-        await register_first_purchase_after_purchase(
+        first_purchase_result = await register_first_purchase_after_purchase(
             referee_id=user.id,
             subscription_id=subscription.id,
             duration_days=pricing.selection.period.days,
             paid_amount_kopeks=pricing.final_total,
             source='miniapp_balance_purchase',
+            bot=bot,
+            notify_referee=notify_referee,
         )
 
-        await db.refresh(user)
-        await db.refresh(subscription)
+        # Скаляры снимаются после коммита покупки и ДО перечитывания: награда
+        # пишется отдельной сессией, а сбой refresh не должен потерять ни
+        # оплаченный срок, ни фактические дни покупателя.
+        subscription_id = subscription.id
+        subscription_tariff_id = getattr(subscription, 'tariff_id', None)
+        paid_end_date = subscription.end_date
+        purchaser_id = user.id
+        referee_days = 0
+        if (
+            first_purchase_result is not None
+            and getattr(first_purchase_result, 'referee_subscription_id', None) == subscription_id
+        ):
+            referee_days = max(0, int(getattr(first_purchase_result, 'referee_days', 0) or 0))
+        fallback_end_date = paid_end_date + timedelta(days=referee_days) if paid_end_date is not None else None
+        receipt_renewed = bool(context.subscription) and not was_trial_conversion
 
         message = texts.t(
             'SUBSCRIPTION_PURCHASED',
@@ -1330,11 +1360,48 @@ class MiniAppSubscriptionPurchaseService:
             )
             message = f'{message}\n\n{note}'
 
+        try:
+            await db.refresh(user)
+            await db.refresh(subscription)
+        except Exception as error:
+            # Покупка и награда уже закоммичены. Для маршрута, которому нужен
+            # только чек (legacy-корзина), отдаём резервный результат из
+            # скаляров: expired ORM дальше не читается.
+            logger.warning(
+                'Subscription purchase committed but refresh failed after reward',
+                user_id=purchaser_id,
+                subscription_id=subscription_id,
+                error=str(error),
+            )
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception(
+                    'Failed to roll back session after post-purchase refresh failure',
+                    subscription_id=subscription_id,
+                )
+            if not allow_stale_result:
+                raise
+            return {
+                'subscription': None,
+                'transaction': None,
+                'was_trial_conversion': was_trial_conversion,
+                'message': message,
+                'first_purchase_result': first_purchase_result,
+                'receipt_fallback': {
+                    'subscription_id': subscription_id,
+                    'tariff_id': subscription_tariff_id,
+                    'end_date': fallback_end_date,
+                    'renewed': receipt_renewed,
+                },
+            }
+
         return {
             'subscription': subscription,
             'transaction': transaction,
             'was_trial_conversion': was_trial_conversion,
             'message': message,
+            'first_purchase_result': first_purchase_result,
         }
 
 

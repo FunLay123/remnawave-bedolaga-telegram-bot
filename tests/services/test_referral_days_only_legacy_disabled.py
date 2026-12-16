@@ -88,6 +88,8 @@ async def test_registration_sends_days_only_notices_and_records_contest(monkeypa
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS', None)
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', None)
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS', 30)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    monkeypatch.setattr(settings, 'TRIAL_DURATION_DAYS', 3)
 
     contest_mock = AsyncMock()
     monkeypatch.setattr(referral_contest_service, 'on_referral_registration', contest_mock)
@@ -106,11 +108,13 @@ async def test_registration_sends_days_only_notices_and_records_contest(monkeypa
         referee_call, referrer_call = bot.send_message.await_args_list
         assert referee_call.args[0] == 1002
         assert 'Добро пожаловать' in referee_call.args[1]
-        assert '+5 дней' in referee_call.args[1]
+        assert 'Вы присоединились по приглашению пользователя' in referee_call.args[1]
+        assert '<b>8 дней</b> пробного периода вместо 3' in referee_call.args[1]
         assert referrer_call.args[0] == 1001
-        assert 'Новый реферал' in referrer_call.args[1]
+        assert 'Друг присоединился' in referrer_call.args[1]
         assert 'от 30 дней' in referrer_call.args[1]
-        assert '+7 дней' in referrer_call.args[1]
+        assert 'за первое подключение друга' in referrer_call.args[1]
+        assert 'до <b>7 дней</b> подписки' in referrer_call.args[1]
 
         rows = (await db.execute(select(ReferralEarning))).scalars().all()
         assert len(rows) == 1
@@ -157,13 +161,17 @@ async def test_registered_notice_has_main_menu_but_welcome_does_not(monkeypatch)
     assert 'reply_markup' not in welcome_call.kwargs
 
     keyboard = registered_call.kwargs['reply_markup']
-    assert len(keyboard.inline_keyboard) == 1
-    assert len(keyboard.inline_keyboard[0]) == 1
-    button = keyboard.inline_keyboard[0][0]
-    assert button.text == 'Главное меню'
-    assert button.callback_data == 'back_to_menu'
-    assert button.icon_custom_emoji_id == '5314310000531766389'
-    assert button.style == 'primary'
+    assert len(keyboard.inline_keyboard) == 2
+    first = keyboard.inline_keyboard[0][0]
+    assert first.text == 'Мои рефералы'
+    assert first.callback_data == 'referral_list'
+    assert first.icon_custom_emoji_id == '5258274739041883702'
+    assert first.style == 'primary'
+    second = keyboard.inline_keyboard[1][0]
+    assert second.text == 'Главное меню'
+    assert second.callback_data == 'back_to_menu'
+    assert second.icon_custom_emoji_id == '5314310000531766389'
+    assert second.style is None
 
 
 @pytest.mark.asyncio
@@ -375,6 +383,7 @@ async def test_welcome_omits_trial_promise_when_trial_is_unavailable(monkeypatch
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS', None)
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', None)
     monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS', 30)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
     monkeypatch.setattr(settings, setting_name, setting_value)
 
     contest_mock = AsyncMock()
@@ -392,16 +401,17 @@ async def test_welcome_omits_trial_promise_when_trial_is_unavailable(monkeypatch
 
         welcome = referee_call.args[1]
         assert 'Добро пожаловать' in welcome
-        assert 'пробному периоду' not in welcome
+        assert 'пробного периода' not in welcome
         assert '+3 дня' not in welcome
 
         inviter = referrer_call.args[1]
-        assert 'Новый реферал' in inviter
+        assert 'Друг присоединился' in inviter
         if setting_name == 'REFERRAL_PROGRAM_ENABLED':
-            assert 'Когда он впервые купит' not in inviter
-            assert '+7 дней' not in inviter
+            assert 'за первое подключение' not in inviter
+            assert 'до <b>7 дней</b>' not in inviter
         else:
-            assert '+7 дней' in inviter
+            assert 'за первое подключение друга' in inviter
+            assert 'до <b>7 дней</b>' in inviter
 
 
 @pytest.mark.asyncio

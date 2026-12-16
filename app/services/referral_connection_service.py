@@ -20,6 +20,7 @@ from html import escape as html_escape
 from typing import Any
 
 import structlog
+from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,7 +37,13 @@ from app.database.models import (
     ReferralRewardType,
     User,
 )
-from app.services.referral_purchase_service import _lock_referrer_target, _lock_user
+from app.services.referral_purchase_service import (
+    _lock_referrer_target,
+    get_pair_referrer_target_days,
+    get_referrer_pair_days,
+    lock_referral_pair,
+    pair_reward_guard,
+)
 from app.services.referral_reward_service import (
     REASON_CONNECTION_BONUS,
     REASON_REGISTRATION_DAYS_ONLY,
@@ -623,6 +630,16 @@ class ReferralConnectionService:
         ``pending`` и ``not_referred`` не создают строку события. ``error`` —
         временный сбой: следующий вызов (вебхук или опрос) повторит проверку.
         """
+        async with pair_reward_guard(referee_id):
+            return await self._process_first_connection_locked(referee_id, source=source, bot=bot)
+
+    async def _process_first_connection_locked(
+        self,
+        referee_id: int,
+        *,
+        source: str,
+        bot: Any = None,
+    ) -> ConnectionResult:
         if not self.is_enabled():
             return ConnectionResult(status='not_referred', referee_id=referee_id)
 
@@ -829,9 +846,11 @@ class ReferralConnectionService:
                 )
                 fingerprint_matches = []
 
-            # Лок пригласившего сериализует окно и начисление: два реферала,
+            # Лок пары сериализует окно и начисление: два реферала,
             # подключившиеся одновременно, не должны оба увидеть 12 дней.
-            if await _lock_user(db, referrer_id) is None:
+            # Порядок тот же, что в учёте первой покупки: оба сервиса читают
+            # общий бонус за пару под одним локом.
+            if not await lock_referral_pair(db, referee_id=referee_id, referrer_id=referrer_id):
                 return await self._record_terminal(
                     db,
                     referrer_id=referrer_id,
@@ -867,6 +886,31 @@ class ReferralConnectionService:
                     status='cap_reached',
                     first_connected_at=first_connected_at,
                 )
+
+            # Подключение и первая покупка — один общий бонус за друга. Аванс
+            # платится только из остатка до настроенной награды, поэтому покупка
+            # после него доплатит разницу, а не полную сумму. Если покупка уже
+            # оплатила потолок, подключение не оплачивается вовсе; если награда
+            # за покупку выключена, подключение остаётся самостоятельным.
+            pair_target_days = get_pair_referrer_target_days()
+            if pair_target_days > 0:
+                pair_granted_days = await get_referrer_pair_days(
+                    db,
+                    referrer_id=referrer_id,
+                    referee_id=referee_id,
+                )
+                pair_remaining_days = max(0, pair_target_days - pair_granted_days)
+                if pair_remaining_days <= 0:
+                    return await self._record_terminal(
+                        db,
+                        referrer_id=referrer_id,
+                        referee_id=referee_id,
+                        status='pair_covered',
+                        first_connected_at=first_connected_at,
+                    )
+                # Аванс не может превысить цель: иначе остаток за покупку стал
+                # бы отрицательным и пара получила бы больше обещанного.
+                bonus_days = min(bonus_days, pair_remaining_days)
 
             target = await _lock_referrer_target(db, referrer_id)
             if target is None:
@@ -994,6 +1038,7 @@ class ReferralConnectionService:
                 referrer_id=referrer_id,
                 subscription_id=subscription_id,
                 days=bonus_days,
+                referee_id=referee_id,
                 bot=bot,
             )
         except Exception:
@@ -1173,14 +1218,21 @@ class ReferralConnectionService:
         referrer_id: int,
         subscription_id: int,
         days: int,
+        referee_id: int | None = None,
         bot: Any = None,
     ) -> None:
         """Синхронизировать панель, сдвинуть Lava и уведомить пригласившего."""
         from app.database.models import Subscription
         from app.services.payment.lava import shift_lava_next_charge_after_manual_extension
+        from app.services.referral_purchase_service import (
+            get_pair_referrer_target_days,
+            get_referrer_pair_days,
+            has_first_purchase_marker,
+        )
         from app.services.remnawave_retry_queue import remnawave_retry_queue
         from app.services.subscription_service import SubscriptionService
 
+        remaining_days = 0
         async with self._session_factory() as db:
             subscription = await db.get(Subscription, subscription_id)
             if subscription is None:
@@ -1221,13 +1273,43 @@ class ReferralConnectionService:
                     error=str(error),
                 )
 
+            # Остаток до цели за друга читается после коммита аванса: №7
+            # показывает реальную доплату за покупку, а не максимум из настроек.
+            # Уже записанный маркер первой покупки (короткая покупка или
+            # поздняя привязка) означает, что доплаты не будет: обещать её
+            # нельзя, даже если леджер пары ещё не дошёл до цели.
+            if referee_id is not None and settings.is_referral_program_enabled():
+                try:
+                    target_days = get_pair_referrer_target_days()
+                    marker_present = await has_first_purchase_marker(db, referee_id)
+                    if target_days > 0 and not marker_present:
+                        granted_days = await get_referrer_pair_days(
+                            db,
+                            referrer_id=referrer_id,
+                            referee_id=referee_id,
+                        )
+                        remaining_days = max(0, target_days - granted_days)
+                except Exception as error:  # pragma: no cover - defensive logging
+                    logger.warning(
+                        'Failed to read remaining referral purchase days',
+                        referee_id=referee_id,
+                        referrer_id=referrer_id,
+                        error=str(error),
+                    )
+                    remaining_days = 0
+
             referrer = await db.get(User, referrer_id)
             if referrer is None:
                 return
 
-        await self._notify_referrer(referrer=referrer, days=days, bot=bot)
+        await self._notify_referrer(
+            referrer=referrer,
+            days=days,
+            bot=bot,
+            remaining_days=remaining_days,
+        )
 
-    async def _notify_referrer(self, *, referrer: User, days: int, bot: Any) -> None:
+    async def _notify_referrer(self, *, referrer: User, days: int, bot: Any, remaining_days: int = 0) -> None:
         if self._notifier is not None:
             await self._notifier(referrer=referrer, days=days, bot=bot)
             return
@@ -1236,21 +1318,33 @@ class ReferralConnectionService:
             return
 
         from app.services.referral_service import send_referral_notification
-        from app.utils.pricing_utils import _pluralize_days_ru
-
-        days_text = f'{days} {_pluralize_days_ru(days)}'
-        message = (
-            '<tg-emoji emoji-id="5235695112419303615">🎉</tg-emoji> '
-            '<b>Друг подключился</b>\n\n'
-            f'Вам +{days_text} к текущей подписке.'
+        from app.utils.referral_ui import (
+            ICON_HOME_ID,
+            ICON_SHARE_ID,
+            build_connection_notice,
+            notification_button,
         )
+
         await send_referral_notification(
             bot,
             referrer.telegram_id,
-            message,
+            build_connection_notice(days, remaining_days=remaining_days),
             user=referrer,
             bonus_days=days,
             level=1,
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        notification_button(
+                            'Пригласить друга',
+                            'menu_referrals',
+                            ICON_SHARE_ID,
+                            primary=True,
+                        )
+                    ],
+                    [notification_button('Главное меню', 'back_to_menu', ICON_HOME_ID)],
+                ]
+            ),
         )
 
 

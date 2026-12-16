@@ -15,13 +15,14 @@ import fnmatch
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import settings
-from app.database.models import Base, Subscription, Transaction, TransactionType, User
+from app.database.models import Base, Subscription, SubscriptionStatus, Transaction, TransactionType, User
 from app.services import subscription_auto_purchase_service as auto, subscription_invoice as invoice
 from app.services.user_cart_service import UserCartService
 from tests.fixtures.sqlite_memory import memory_session
@@ -403,10 +404,38 @@ def _classic_mode(monkeypatch):
 
 class _PanelStub:
     async def update_remnawave_user(self, db, subscription, **kwargs):
-        return None
+        return object()
 
     async def create_remnawave_user(self, db, subscription, **kwargs):
-        return None
+        return object()
+
+
+class _RecordingPanelStub(_PanelStub):
+    """Панель на границе: запоминает обращения награды и корзины."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int, object]] = []
+        self.fail_update_for: set[int] = set()
+        self.fail_create_for: set[int] = set()
+
+    def _record(self, action: str, subscription):
+        self.calls.append((action, subscription.id, subscription.end_date))
+        return object()
+
+    async def sync_remnawave_user(self, db, subscription, **kwargs):
+        return self._record('sync', subscription)
+
+    async def update_remnawave_user(self, db, subscription, **kwargs):
+        if subscription.id in self.fail_update_for:
+            await db.rollback()
+            return None
+        return self._record('update', subscription)
+
+    async def create_remnawave_user(self, db, subscription, **kwargs):
+        if subscription.id in self.fail_create_for:
+            await db.rollback()
+            return None
+        return self._record('create', subscription)
 
 
 class _AdminNotifyStub:
@@ -556,6 +585,432 @@ async def test_trial_conversion_is_reported_as_activation(monkeypatch, cart_serv
     assert (
         bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data == 'subscription_connect'
     )
+
+
+@pytest.mark.parametrize(
+    ('cart_mode', 'is_trial'),
+    [('extend', False), ('extend', True), ('tariff_purchase', False)],
+)
+async def test_checkout_both_carts_rewards_first_purchase(
+    monkeypatch,
+    cart_service,
+    cart_mode,
+    is_trial,
+):
+    """Оплаченный счёт исполняет любую корзину и засчитывает первую покупку.
+
+    Путь счёта не зависит от ``AUTO_PURCHASE_AFTER_TOPUP_ENABLED``: покупку
+    делает ``finish_checkout`` через ``_process_single_cart``. Оба обработчика
+    обязаны позвать общий сервис, а чек — показать срок с бонусными днями.
+    """
+    from app.database.models import ReferralEarning, Tariff
+    from app.services.referral_purchase_service import has_first_purchase_marker
+    from app.services.referral_reward_service import (
+        REASON_FIRST_PURCHASE,
+        REASON_FIRST_PURCHASE_REFEREE,
+    )
+    from app.utils.timezone import format_local_datetime
+
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS', 30)
+    monkeypatch.setattr(type(settings), 'get_available_renewal_periods', lambda self: [90])
+    # Покупка через счёт не должна зависеть от тихой автопокупки после пополнения.
+    monkeypatch.setattr(settings, 'AUTO_PURCHASE_AFTER_TOPUP_ENABLED', False)
+
+    _patch_fulfilment(monkeypatch)
+    monkeypatch.setattr(
+        'app.services.pricing_engine.pricing_engine.calculate_tariff_purchase_price',
+        AsyncMock(return_value=SimpleNamespace(final_total=PRICE, promo_offer_discount=0)),
+    )
+    # Настоящий _post_commit_effects: на границе подменяются только панель,
+    # Lava и очередь повторов. Так проверяются оба фактических обращения к
+    # панели и итоговый срок, а не только вызов награды.
+    from app.services import remnawave_retry_queue as retry_module
+    from app.services.payment import lava as lava_module
+
+    panel = _RecordingPanelStub()
+    panel_factory = lambda: panel  # noqa: E731
+    monkeypatch.setattr(auto, 'SubscriptionService', panel_factory)
+    monkeypatch.setattr('app.services.subscription_service.SubscriptionService', panel_factory)
+    monkeypatch.setattr(
+        lava_module,
+        'shift_lava_next_charge_after_manual_extension',
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(retry_module.remnawave_retry_queue, 'enqueue', MagicMock())
+    # Уведомления включены: проверяем, что покупатель получает только чек,
+    # а пригласивший — отдельное №8.
+    monkeypatch.setattr(settings, 'REFERRAL_NOTIFICATIONS_ENABLED', True)
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(
+        'app.services.referral_purchase_service._schedule_first_purchase_device_recording',
+        MagicMock(),
+    )
+
+    bot = _bot()
+    async with memory_session(monkeypatch, list(Base.metadata.sorted_tables)) as db:
+        monkeypatch.setattr(
+            'app.database.database.AsyncSessionLocal',
+            async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False),
+        )
+        now = datetime.now(UTC)
+        referrer = User(
+            id=1,
+            telegram_id=555000100,
+            first_name='R',
+            status='active',
+            language='ru',
+            balance_kopeks=0,
+            created_at=now,
+        )
+        user = User(
+            id=USER_ID,
+            telegram_id=555000111,
+            first_name='U',
+            status='active',
+            language='ru',
+            balance_kopeks=BALANCE,
+            referred_by_id=1,
+            created_at=now,
+        )
+        referrer_sub = Subscription(
+            id=11,
+            user_id=1,
+            remnawave_short_id='sub-ref-11',
+            status=SubscriptionStatus.ACTIVE.value,
+            is_trial=False,
+            start_date=now - timedelta(days=1),
+            end_date=now + timedelta(days=30),
+            traffic_limit_gb=100,
+            device_limit=1,
+        )
+        db.add_all(
+            [
+                referrer,
+                user,
+                referrer_sub,
+                Tariff(
+                    id=7,
+                    name='Tariff 7',
+                    is_active=True,
+                    is_daily=False,
+                    period_prices={'90': PRICE},
+                    allowed_squads=['squad-a'],
+                    traffic_limit_gb=100,
+                    device_limit=1,
+                ),
+            ]
+        )
+        old_end = None
+        if cart_mode == 'extend':
+            db.add(
+                Subscription(
+                    id=SUB_ID,
+                    user_id=USER_ID,
+                    remnawave_short_id='sub-referral-42',
+                    status=SubscriptionStatus.ACTIVE.value,
+                    is_trial=is_trial,
+                    start_date=now - timedelta(days=15),
+                    end_date=now + timedelta(days=15),
+                    traffic_limit_gb=100,
+                    device_limit=1,
+                )
+            )
+        await db.commit()
+        referrer_end_before = referrer_sub.end_date
+        if cart_mode == 'extend':
+            old_end = (await db.get(Subscription, SUB_ID)).end_date
+            cart = _bound_extend_cart()
+            cart['period_days'] = 90
+            cart['description'] = 'Продление подписки на 90 дней'
+        else:
+            cart = {
+                'cart_mode': 'tariff_purchase',
+                'tariff_id': 7,
+                'period_days': 90,
+                'total_price': PRICE,
+                'user_id': USER_ID,
+                'checkout_id': TOKEN,
+                'saved_cart': True,
+                'return_to_cart': False,
+            }
+        await cart_service.save_user_cart(USER_ID, cart)
+
+        assert await invoice.finish_checkout(db, user, bot, 15000, {'checkout_id': TOKEN})
+        # Второй счёт по тому же заказу — только зачисление, без покупки и награды.
+        assert await invoice.finish_checkout(db, user, bot, 15000, {'checkout_id': TOKEN})
+
+        db.expire_all()
+        after_user = await db.get(User, USER_ID)
+        subscriptions = (await db.execute(select(Subscription).where(Subscription.user_id == USER_ID))).scalars().all()
+        referrer_after = await db.get(Subscription, 11)
+        ledger = (await db.execute(select(ReferralEarning))).scalars().all()
+        marker = await has_first_purchase_marker(db, USER_ID)
+
+    assert len(subscriptions) == 1
+    subscription = subscriptions[0]
+    if cart_mode == 'extend':
+        assert subscription.id == SUB_ID
+        assert subscription.end_date == old_end + timedelta(days=100)
+    else:
+        assert abs((subscription.end_date - (subscription.start_date + timedelta(days=100))).total_seconds()) <= 2
+    assert referrer_after.end_date == referrer_end_before + timedelta(days=10)
+
+    reasons = {row.reason: row.days_granted for row in ledger}
+    assert reasons[REASON_FIRST_PURCHASE] == 10
+    assert reasons[REASON_FIRST_PURCHASE_REFEREE] == 10
+    assert marker is True
+    assert after_user.balance_kopeks == BALANCE - PRICE
+
+    assert bot.send_message.await_count == 3
+    buyer_messages = [
+        call.kwargs['text'] for call in bot.send_message.await_args_list if call.kwargs.get('chat_id') == 555000111
+    ]
+    referrer_messages = [
+        call.kwargs['text'] for call in bot.send_message.await_args_list if call.kwargs.get('chat_id') == 555000100
+    ]
+    assert len(buyer_messages) == 2
+    receipt_text = buyer_messages[0]
+    assert ('Подписка продлена' if cart_mode == 'extend' and not is_trial else 'Подписка активирована') in receipt_text
+    assert '90 дней' in receipt_text
+    # Фактическая награда покупателя показывается в самом чеке, а не отдельным
+    # сообщением №9: иначе покупатель увидел бы награду дважды.
+    assert 'Бонус за приглашение: <b>+10 дней</b>' in receipt_text
+    assert all('Вам начислено' not in message for message in buyer_messages)
+    # Чек показывает срок уже с наградой: иначе пользователь увидит дату без
+    # +10 дней, хотя она уже в базе и в панели.
+    assert format_local_datetime(subscription.end_date, '%d.%m.%Y') in receipt_text
+    assert 'уже обрабатывается' in buyer_messages[1]
+    # Пригласивший получает своё №8 независимо от чека покупателя.
+    assert len(referrer_messages) == 1
+    assert 'Друг купил подписку!' in referrer_messages[0]
+
+    # Награда синхронизировала подписку в своей сессии, корзина затем обновила
+    # её в панели. Оба фактических обращения видят один срок с +10 днями.
+    target_calls = [call for call in panel.calls if call[1] == subscription.id]
+    assert target_calls[0][0] == 'sync'
+    assert target_calls[-1][0] == ('update' if cart_mode == 'extend' else 'create')
+    assert all(call[2] == subscription.end_date for call in target_calls)
+    assert len(panel.calls) == 3
+
+
+@pytest.mark.parametrize('cart_mode', ['extend', 'tariff_purchase'])
+async def test_reward_refresh_failure_still_confirms_checkout(monkeypatch, cart_service, cart_mode):
+    """Сбой перечитывания награды не делает успешную покупку «неподтверждённой».
+
+    Награда уже закоммичена отдельной сессией. Если эта сессия не может
+    перечитать подписку (объект expired, транзакция аварийная), чек обязан
+    собраться из скалярных значений, а счёт — закрыться как выполненный, а не
+    уйти в ``CLAIM_UNCERTAIN`` после фактического списания.
+    """
+    from app.database.models import ReferralEarning, Tariff
+    from app.services.referral_reward_service import REASON_FIRST_PURCHASE
+    from app.utils.timezone import format_local_datetime
+
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS', 30)
+    monkeypatch.setattr(settings, 'REFERRAL_NOTIFICATIONS_ENABLED', False)
+    monkeypatch.setattr(type(settings), 'get_available_renewal_periods', lambda self: [90])
+
+    _patch_fulfilment(monkeypatch)
+    monkeypatch.setattr(
+        'app.services.pricing_engine.pricing_engine.calculate_tariff_purchase_price',
+        AsyncMock(return_value=SimpleNamespace(final_total=PRICE, promo_offer_discount=0)),
+    )
+    monkeypatch.setattr(
+        'app.services.referral_purchase_service._post_commit_effects',
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        'app.services.referral_purchase_service._schedule_first_purchase_device_recording',
+        MagicMock(),
+    )
+
+    bot = _bot()
+    async with memory_session(monkeypatch, list(Base.metadata.sorted_tables)) as db:
+        monkeypatch.setattr(
+            'app.database.database.AsyncSessionLocal',
+            async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False),
+        )
+        now = datetime.now(UTC)
+        db.add_all(
+            [
+                User(
+                    id=1,
+                    telegram_id=555000100,
+                    first_name='R',
+                    status='active',
+                    language='ru',
+                    balance_kopeks=0,
+                    created_at=now,
+                ),
+                User(
+                    id=USER_ID,
+                    telegram_id=555000111,
+                    first_name='U',
+                    status='active',
+                    language='ru',
+                    balance_kopeks=BALANCE,
+                    referred_by_id=1,
+                    created_at=now,
+                ),
+                Subscription(
+                    id=11,
+                    user_id=1,
+                    remnawave_short_id='sub-ref-fail',
+                    status=SubscriptionStatus.ACTIVE.value,
+                    is_trial=False,
+                    start_date=now - timedelta(days=1),
+                    end_date=now + timedelta(days=30),
+                    traffic_limit_gb=100,
+                    device_limit=1,
+                ),
+                Tariff(
+                    id=7,
+                    name='Tariff 7',
+                    is_active=True,
+                    is_daily=False,
+                    period_prices={'90': PRICE},
+                    allowed_squads=['squad-a'],
+                    traffic_limit_gb=100,
+                    device_limit=1,
+                ),
+            ]
+        )
+        if cart_mode == 'extend':
+            db.add(
+                Subscription(
+                    id=SUB_ID,
+                    user_id=USER_ID,
+                    remnawave_short_id='sub-ref-fail-42',
+                    status=SubscriptionStatus.ACTIVE.value,
+                    is_trial=False,
+                    start_date=now - timedelta(days=15),
+                    end_date=now + timedelta(days=15),
+                    traffic_limit_gb=100,
+                    device_limit=1,
+                )
+            )
+        await db.commit()
+
+        user = await db.get(User, USER_ID)
+        if cart_mode == 'extend':
+            old_end = (await db.get(Subscription, SUB_ID)).end_date
+            cart = _bound_extend_cart()
+            cart['period_days'] = 90
+        else:
+            old_end = None
+            cart = {
+                'cart_mode': 'tariff_purchase',
+                'tariff_id': 7,
+                'period_days': 90,
+                'total_price': PRICE,
+                'user_id': USER_ID,
+                'checkout_id': TOKEN,
+                'saved_cart': True,
+                'return_to_cart': False,
+            }
+        await cart_service.save_user_cart(USER_ID, cart)
+
+        real_refresh = db.refresh
+
+        async def flaky_refresh(instance, *args, **kwargs):
+            # Сбой именно перечитывания награды: внутренние refresh с явными
+            # полями (tariff и т.п.) должны продолжать работать.
+            if isinstance(instance, Subscription) and not args and not kwargs:
+                raise RuntimeError('subscription refresh failed')
+            return await real_refresh(instance, *args, **kwargs)
+
+        real_get = db.get
+
+        async def flaky_get(entity, ident, **kwargs):
+            if entity is Subscription:
+                raise RuntimeError('subscription get failed')
+            return await real_get(entity, ident, **kwargs)
+
+        monkeypatch.setattr(db, 'refresh', flaky_refresh)
+        monkeypatch.setattr(db, 'get', flaky_get)
+
+        assert await invoice.finish_checkout(db, user, bot, 15000, {'checkout_id': TOKEN})
+        claim = cart_service._redis_client.storage[f'checkout_claim:{USER_ID}:{TOKEN}']
+
+        # Состояние после покупки читаем в отдельной сессии: объекты этой
+        # намеренно сломаны, а `db.get` для Subscription в ней уже не нужен.
+        async with async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False)() as fresh:
+            subscription = (
+                await fresh.execute(select(Subscription).where(Subscription.user_id == USER_ID))
+            ).scalar_one()
+            ledger = (await fresh.execute(select(ReferralEarning))).scalars().all()
+
+    assert claim == invoice.CLAIM_DONE
+    if cart_mode == 'extend':
+        assert subscription.end_date == old_end + timedelta(days=100)
+    else:
+        assert abs((subscription.end_date - (subscription.start_date + timedelta(days=100))).total_seconds()) <= 2
+    reasons = {row.reason: row.days_granted for row in ledger}
+    assert reasons[REASON_FIRST_PURCHASE] == 10
+    assert len(bot.send_message.await_args_list) == 1
+    receipt_text = bot.send_message.await_args_list[0].kwargs['text']
+    assert format_local_datetime(subscription.end_date, '%d.%m.%Y') in receipt_text
+    # Резервная ветка после сбоя refresh тоже знает фактическую награду:
+    # срок уже содержит +10 дней, а чек обязан назвать их отдельной строкой.
+    assert 'Бонус за приглашение: <b>+10 дней</b>' in receipt_text
+    assert 'Проверьте статус' not in receipt_text
+
+
+async def test_real_panel_failure_keeps_checkout_confirmed(monkeypatch, cart_service):
+    """Панель делает rollback и возвращает None — счёт всё равно подтверждён."""
+    from app.services import remnawave_retry_queue as retry_module
+    from app.services.payment import lava as lava_module
+
+    _patch_fulfilment(monkeypatch)
+    panel = _RecordingPanelStub()
+    panel.fail_update_for = {SUB_ID}
+    panel_factory = lambda: panel  # noqa: E731
+    monkeypatch.setattr(auto, 'SubscriptionService', panel_factory)
+    monkeypatch.setattr('app.services.subscription_service.SubscriptionService', panel_factory)
+    enqueue = MagicMock()
+    monkeypatch.setattr(retry_module.remnawave_retry_queue, 'enqueue', enqueue)
+    monkeypatch.setattr(
+        lava_module,
+        'shift_lava_next_charge_after_manual_extension',
+        AsyncMock(return_value=None),
+    )
+
+    bot = _bot()
+    async with memory_session(monkeypatch, list(Base.metadata.sorted_tables)) as db:
+        monkeypatch.setattr(
+            'app.database.database.AsyncSessionLocal',
+            async_sessionmaker(db.bind, expire_on_commit=False, autoflush=False),
+        )
+        user, subscription = await _seed(db)
+        old_end = subscription.end_date
+        await cart_service.save_user_cart(USER_ID, _bound_extend_cart())
+
+        assert await invoice.finish_checkout(db, user, bot, 15000, {'checkout_id': TOKEN})
+        claim = cart_service._redis_client.storage[f'checkout_claim:{USER_ID}:{TOKEN}']
+
+        # Панельная сессия сделала rollback; сессия покупателя обязана остаться
+        # рабочей, иначе чек и баланс упадут на expired-объектах.
+        db.expire_all()
+        after_user = await db.get(User, USER_ID)
+        after_sub = await db.get(Subscription, SUB_ID)
+
+    assert claim == invoice.CLAIM_DONE
+    assert after_user.balance_kopeks == BALANCE - PRICE
+    assert after_sub.end_date == old_end + timedelta(days=30)
+    text = bot.send_message.await_args.kwargs['text']
+    assert 'Подписка продлена' in text
+    assert 'Проверьте статус' not in text
+    enqueue.assert_called_once_with(subscription_id=SUB_ID, user_id=USER_ID, action='update')
 
 
 async def test_real_fulfilment_reports_credit_when_price_grew(monkeypatch, cart_service):
@@ -838,3 +1293,223 @@ async def test_delivery_failure_falls_back_without_second_debit(monkeypatch, car
     assert after_sub.end_date >= old_end + timedelta(days=29)
     assert cart_service._redis_client.storage[f'checkout_claim:{USER_ID}:{TOKEN}'] == invoice.CLAIM_DONE
     assert await cart_service.get_user_cart(USER_ID) is None
+
+
+# ---------------------------------------------------------------------------
+# Один объединённый чек: награда покупателя показывается в нём самом, отдельное
+# уведомление №9 при этом не отправляется. Активация с бонусом — №14, продление
+# с бонусом — №11, без бонуса остаётся штатный чек.
+# ---------------------------------------------------------------------------
+
+
+def _receipt(*, renewed: bool, bonus_days: int = 0):
+    return invoice.Receipt(
+        renewed=renewed,
+        days=90 if not renewed else 30,
+        end_date=datetime(2027, 3, 25, tzinfo=UTC),
+        charged=45000,
+        bonus_days=bonus_days,
+    )
+
+
+async def test_activation_receipt_with_bonus_matches_mockup(monkeypatch):
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    bot = AsyncMock()
+
+    await invoice._notify(bot, 45, 15000, 0, _receipt(renewed=False, bonus_days=10))
+
+    call = bot.send_message.await_args
+    text = call.kwargs['text']
+    assert 'Подписка активирована' in text
+    assert 'Период: <b>90 дней</b>' in text
+    assert 'Бонус за приглашение: <b>+10 дней</b>' in text
+    assert 'Действует до: 25.03.2027' in text
+    assert 'Списано: <b>450 ₽</b>' in text
+    assert 'Баланс: 0 ₽' in text
+    assert 'Приглашайте друзей и получайте до <b>10 дней</b> подписки за каждого!' in text
+
+    rows = call.kwargs['reply_markup'].inline_keyboard
+    assert len(rows) == 3
+    connect, invite, home = (row[0] for row in rows)
+    assert (connect.text, connect.callback_data, connect.icon_custom_emoji_id) == (
+        'Подключиться',
+        'subscription_connect',
+        '5084923566848213749',
+    )
+    assert connect.style == 'primary'
+    assert (invite.text, invite.callback_data, invite.icon_custom_emoji_id) == (
+        'Пригласить друга',
+        'menu_referrals',
+        '5343636681473935403',
+    )
+    assert invite.style is None
+    assert (home.text, home.callback_data) == ('Главное меню', 'back_to_menu')
+
+
+async def test_renewal_receipt_with_bonus_matches_mockup(monkeypatch):
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    bot = AsyncMock()
+
+    await invoice._notify(bot, 45, 15000, 0, _receipt(renewed=True, bonus_days=10))
+
+    call = bot.send_message.await_args
+    text = call.kwargs['text']
+    assert 'Подписка продлена' in text
+    assert 'Добавлено: <b>30 дней</b>' in text
+    assert 'Бонус за приглашение: <b>+10 дней</b>' in text
+    assert 'Приглашайте друзей' not in text
+
+    rows = call.kwargs['reply_markup'].inline_keyboard
+    assert len(rows) == 2
+    assert rows[0][0].text == 'Моя подписка'
+    assert rows[1][0].callback_data == 'back_to_menu'
+
+
+async def test_receipt_without_bonus_stays_standard(monkeypatch):
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    bot = AsyncMock()
+
+    await invoice._notify(bot, 45, 15000, 0, _receipt(renewed=False, bonus_days=0))
+
+    call = bot.send_message.await_args
+    text = call.kwargs['text']
+    assert 'Бонус за приглашение' not in text
+    assert 'Приглашайте друзей' not in text
+    assert len(call.kwargs['reply_markup'].inline_keyboard) == 2
+
+
+async def test_combined_receipt_plain_fallback_keeps_bonus_once(monkeypatch):
+    """Гарантированный отказ HTML: резервный текст называет награду один раз."""
+    from aiogram.exceptions import TelegramBadRequest
+
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_CONNECTION_BONUS_DAYS', 3)
+    bot = _ErrorThenRecordBot(lambda: TelegramBadRequest(SimpleNamespace(), 'bad html'))
+
+    await invoice._notify(bot, 45, 15000, 0, _receipt(renewed=False, bonus_days=10))
+
+    assert bot.calls == 2
+    assert len(bot.sent) == 1
+    fallback = bot.sent[0]
+    assert 'Бонус за приглашение: +10 дней' in fallback['text']
+    assert 'Приглашайте друзей' in fallback['text']
+    assert 'reply_markup' not in fallback
+
+
+def test_receipt_from_keeps_bonus_days_and_defaults_to_zero():
+    base = {
+        'renewed': False,
+        'days': 90,
+        'end_date': datetime(2027, 3, 25, tzinfo=UTC),
+        'charged': 45000,
+    }
+
+    assert invoice._receipt_from({**base, 'bonus_days': 7}).bonus_days == 7
+    assert invoice._receipt_from(base).bonus_days == 0
+
+
+class _ErrorThenRecordBot:
+    """Первый send падает заданным исключением, успешные — записываются."""
+
+    def __init__(self, error_factory):
+        self.error_factory = error_factory
+        self.calls = 0
+        self.sent: list[dict] = []
+
+    async def send_message(self, **kwargs):
+        self.calls += 1
+        if self.error_factory is not None:
+            error = self.error_factory()
+            self.error_factory = None
+            raise error
+        self.sent.append(kwargs)
+
+
+async def test_bonus_receipt_uncertain_delivery_is_not_repeated(monkeypatch):
+    """Таймаут/неизвестный результат: повторного бонусного чека быть не может."""
+    from aiogram.exceptions import TelegramNetworkError
+
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    bot = _ErrorThenRecordBot(lambda: TelegramNetworkError(SimpleNamespace(), 'timed out'))
+
+    await invoice._notify(bot, 45, 15000, 0, _receipt(renewed=False, bonus_days=10))
+
+    assert bot.calls == 1
+    assert bot.sent == []
+
+
+async def test_bonus_receipt_definite_html_failure_falls_back_plain(monkeypatch):
+    """Гарантированный отказ HTML (400) — резервный plain разрешён."""
+    from aiogram.exceptions import TelegramBadRequest
+
+    monkeypatch.setattr(settings, 'ENABLE_NOTIFICATIONS', True)
+    monkeypatch.setattr(settings, 'REFERRAL_PROGRAM_ENABLED', True)
+    monkeypatch.setattr(settings, 'REFERRAL_REWARD_SCHEME', 'days_only')
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_BONUS_DAYS', 10)
+    monkeypatch.setattr(settings, 'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS', 10)
+    bot = _ErrorThenRecordBot(lambda: TelegramBadRequest(SimpleNamespace(), 'bad html'))
+
+    await invoice._notify(bot, 45, 15000, 0, _receipt(renewed=False, bonus_days=10))
+
+    assert bot.calls == 2
+    assert len(bot.sent) == 1
+    fallback = bot.sent[0]
+    assert 'Бонус за приглашение: +10 дней' in fallback['text']
+    assert 'Приглашайте друзей' in fallback['text']
+    assert 'reply_markup' not in fallback
+
+
+async def test_bonus_receipt_uncertain_delivery_keeps_paid_checkout(monkeypatch, cart_service):
+    """Неизвестная доставка не откатывает покупку и не шлёт второй чек."""
+    from aiogram.exceptions import TelegramNetworkError
+
+    monkeypatch.setattr(type(invoice.settings), 'is_notifications_enabled', lambda self: True)
+    bot = _ErrorThenRecordBot(lambda: TelegramNetworkError(SimpleNamespace(), 'timed out'))
+    db = AsyncMock()
+    user = SimpleNamespace(id=USER_ID, telegram_id=45, language='ru', balance_kopeks=BALANCE)
+    cart = dict(
+        user_id=USER_ID,
+        cart_mode='extend',
+        total_price=PRICE,
+        period_days=30,
+        subscription_id=8,
+    )
+
+    async def process(db, user, data, *, bot=None, receipt=None, notify_user=True):
+        user.balance_kopeks -= PRICE
+        receipt.update(
+            renewed=False,
+            days=30,
+            end_date=datetime(2027, 1, 11, 12, tzinfo=UTC),
+            charged=PRICE,
+            bonus_days=10,
+        )
+        return True
+
+    monkeypatch.setattr(auto, '_process_single_cart', process)
+    token = await invoice.save_checkout(user.id, cart)
+
+    assert await invoice.finish_checkout(db, user, bot, 15000, {'checkout_id': token}) is True
+
+    assert cart_service._redis_client.storage[f'checkout_claim:{USER_ID}:{token}'] == invoice.CLAIM_DONE
+    assert await cart_service.get_user_cart(USER_ID) is None
+    assert bot.calls == 1
+    assert bot.sent == []

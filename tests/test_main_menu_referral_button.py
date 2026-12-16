@@ -1,5 +1,6 @@
 from app.config import settings
 from app.keyboards.inline import get_main_menu_keyboard
+from app.utils.referral_ui import ICON_INVITE_BUTTON_ID
 
 
 def test_referral_button_is_full_width_without_primary(monkeypatch):
@@ -15,8 +16,8 @@ def test_referral_button_is_full_width_without_primary(monkeypatch):
 
     assert len(referral_row) == 1
     button = referral_row[0]
-    assert button.text == 'Партнёрка'
-    assert button.icon_custom_emoji_id == '5343636681473935403'
+    assert button.text == 'Пригласить друга'
+    assert button.icon_custom_emoji_id == ICON_INVITE_BUTTON_ID == '5343636681473935403'
     assert button.style is None
 
     support_indexes = [

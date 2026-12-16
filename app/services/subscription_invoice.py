@@ -4,8 +4,13 @@ The user picks a subscription/period, lacks balance and taps "top up N ₽".  Th
 saved cart gets an unguessable ``checkout_id``; the top-up buttons of that screen
 carry it in their callback data and every provider stores it in the local
 payment metadata.  When *that* invoice is paid, the cart is fulfilled and the
-single result notification is sent from here.  Ordinary top-ups never touch the
-cart, even if an old cart is still lying in Redis.
+single result notification is sent from here.  Ordinary top-ups cannot fulfil
+a token-bound cart.
+
+SUBSCRIPTION_AUTO_CHECKOUT_ENABLED controls creation of bound checkouts.
+AUTO_PURCHASE_AFTER_TOPUP_ENABLED independently controls the legacy scan of
+unbound carts.  Both use UserCartService and share the tariff purchase and
+renewal handlers, so disabling the legacy scan does not disable those handlers.
 
 The token is the only key that may fulfil a checkout.  A token-bound invoice is
 always handled here (even when the cart is gone), so a stale/replaced invoice
@@ -24,8 +29,10 @@ from datetime import datetime
 
 import structlog
 from aiogram.types import InlineKeyboardMarkup
+from sqlalchemy import select
 
 from app.config import settings
+from app.database.models import User
 from app.services.user_cart_service import user_cart_service
 from app.utils.formatters import format_days_declension
 from app.utils.notification_emoji import style_notification_text
@@ -93,6 +100,9 @@ class Receipt:
     days: int
     end_date: datetime
     charged: int
+    #: Фактические бонусные дни покупателя, уже вошедшие в ``end_date``.
+    #: Ноль — штатный чек без строки награды.
+    bonus_days: int = 0
 
 
 @dataclass(frozen=True)
@@ -669,6 +679,37 @@ def _claim_key(user_id: int, token: str) -> str:
     return _CLAIM_KEY.format(user_id=user_id, token=token)
 
 
+def _delivery_failed_definitely(error: BaseException) -> bool:
+    """Запрос гарантированно отклонён Telegram и сообщение не доставлено.
+
+    Только явные 4xx-отказы: таймаут, обрыв сети и 5xx могли случиться уже
+    после доставки, поэтому повторять объединённый чек нельзя. Неизвестное
+    исключение тоже считается неопределённым результатом.
+    """
+    try:
+        from aiogram.exceptions import (
+            TelegramBadRequest,
+            TelegramConflictError,
+            TelegramEntityTooLarge,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramUnauthorizedError,
+        )
+    except Exception:  # pragma: no cover - aiogram is a hard dependency
+        return False
+    return isinstance(
+        error,
+        (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramConflictError,
+            TelegramUnauthorizedError,
+            TelegramEntityTooLarge,
+        ),
+    )
+
+
 async def _notify(
     bot,
     chat_id,
@@ -682,21 +723,53 @@ async def _notify(
     if not bot or not chat_id or not settings.is_notifications_enabled():
         return
     if receipt and status == 'receipt':
+        from app.utils.referral_ui import (
+            ICON_INVITE,
+            ICON_INVITE_BUTTON_ID,
+            invite_pitch,
+            notification_button,
+        )
+
         title, period = ('Подписка продлена', 'Добавлено') if receipt.renewed else ('Подписка активирована', 'Период')
-        text = (
-            f'{PAYMENT_SCREEN_HEADER} <b>{title}</b>\n\n'
-            f'{PAYMENT_BULLET} {period}: <b>{format_days_declension(receipt.days)}</b>\n'
-            f'{PAYMENT_SUB_BULLET} Действует до: {format_local_datetime(receipt.end_date, "%d.%m.%Y")}\n'
-            f'{PAYMENT_SUB_BULLET} Списано: <b>{_money(receipt.charged)}</b>\n'
-            f'{PAYMENT_SUB_BULLET} Баланс: {_money(balance)}'
+        lines = [
+            f'{PAYMENT_SCREEN_HEADER} <b>{title}</b>',
+            '',
+            f'{PAYMENT_BULLET} {period}: <b>{format_days_declension(receipt.days)}</b>',
+        ]
+        # Награда уже вошла в end_date: строка только называет её, дата второй
+        # раз не пересчитывается.
+        if receipt.bonus_days > 0:
+            lines.append(f'{ICON_INVITE} Бонус за приглашение: <b>+{format_days_declension(receipt.bonus_days)}</b>')
+        lines.extend(
+            [
+                f'{PAYMENT_SUB_BULLET} Действует до: {format_local_datetime(receipt.end_date, "%d.%m.%Y")}',
+                f'{PAYMENT_SUB_BULLET} Списано: <b>{_money(receipt.charged)}</b>',
+                f'{PAYMENT_SUB_BULLET} Баланс: {_money(balance)}',
+            ]
         )
-        action = (
-            styled_button('nav:my_subscription', 'Моя подписка', callback_data='menu_subscription')
-            if receipt.renewed
-            else styled_button('subscription:connect', 'Подключиться', callback_data='subscription_connect')
-        )
+        # №14: активация с наградой заменяет отдельное №9 и приглашает друга.
+        if receipt.bonus_days > 0 and not receipt.renewed:
+            lines.extend(['', invite_pitch()])
+        text = '\n'.join(lines)
         home = styled_button('nav:main_menu', 'Главное меню', callback_data='back_to_menu')
-        markup = InlineKeyboardMarkup(inline_keyboard=[[action], [home]])
+        if receipt.renewed:
+            action = styled_button('nav:my_subscription', 'Моя подписка', callback_data='menu_subscription')
+            markup = InlineKeyboardMarkup(inline_keyboard=[[action], [home]])
+        else:
+            action = styled_button('subscription:connect', 'Подключиться', callback_data='subscription_connect')
+            rows = [[action]]
+            if receipt.bonus_days > 0:
+                rows.append(
+                    [
+                        notification_button(
+                            'Пригласить друга',
+                            'menu_referrals',
+                            ICON_INVITE_BUTTON_ID,
+                        )
+                    ]
+                )
+            rows.append([home])
+            markup = InlineKeyboardMarkup(inline_keyboard=rows)
     elif status == 'duplicate':
         text = style_notification_text(
             f'ℹ️ <b>Платёж получен</b>\n\n'
@@ -727,6 +800,7 @@ async def _notify(
         action = styled_button('subscription:buy', 'Повторить покупку', callback_data=retry_callback)
         home = styled_button('nav:main_menu', 'Главное меню', callback_data='back_to_menu')
         markup = InlineKeyboardMarkup(inline_keyboard=[[action], [home]])
+    bonus_receipt = bool(receipt and receipt.bonus_days > 0)
     try:
         await bot.send_message(
             chat_id=chat_id,
@@ -735,10 +809,19 @@ async def _notify(
             reply_markup=markup,
         )
         return
-    except Exception:
+    except Exception as error:
         # Never pretend the result screen was delivered: the provider already
         # skipped its own generic screen for this token-bound invoice.
         logger.exception('Не удалось отправить итоговое уведомление оплаты подписки', user_id=chat_id)
+        if bonus_receipt and not _delivery_failed_definitely(error):
+            # Таймаут/неизвестный результат: сообщение могло дойти. Второй
+            # бонусный чек (пусть и plain) был бы дублем награды. Покупка уже
+            # подтверждена, поэтому молча завершаем доставку.
+            logger.warning(
+                'Бонусный чек: результат доставки неизвестен, повтор не отправляем',
+                user_id=chat_id,
+            )
+            return
 
     # A safe fallback that does not touch money: send the same result as plain
     # text without markup.  If even this fails, raise so the provider-level
@@ -748,6 +831,12 @@ async def _notify(
         await bot.send_message(chat_id=chat_id, text=plain_text)
     except Exception as error:
         logger.exception('Повторная доставка итогового уведомления не удалась', user_id=chat_id)
+        if bonus_receipt and not _delivery_failed_definitely(error):
+            logger.warning(
+                'Бонусный чек: резервная доставка не определена, третий раз не отправляем',
+                user_id=chat_id,
+            )
+            return
         raise CheckoutNotificationError('checkout result could not be delivered') from error
 
 
@@ -760,6 +849,7 @@ def _receipt_from(source: dict | None) -> Receipt | None:
             days=int(source['days']),
             end_date=source['end_date'],
             charged=int(source['charged']),
+            bonus_days=max(0, int(source.get('bonus_days') or 0)),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -791,6 +881,43 @@ def _balance(user) -> int:
         return int(getattr(user, 'balance_kopeks', 0) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+async def _read_balance_safely(user_id: int, fallback: int) -> int:
+    """Баланс скаляром в отдельной сессии — когда ORM-объект уже нельзя читать."""
+    try:
+        from app.database.database import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as fresh_db:
+            value = (await fresh_db.execute(select(User.balance_kopeks).where(User.id == user_id))).scalar_one_or_none()
+        return int(value) if value is not None else fallback
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning('Не удалось прочитать баланс после покупки', user_id=user_id, error=error)
+        return fallback
+
+
+async def _balance_after_process(db, user, user_id: int, fallback: int) -> int:
+    """Баланс после покупки, не полагаясь на возможно expired ORM-объект.
+
+    Обработчик корзины мог закончиться откатом панельной или реферальной
+    сессии и экспайрить ``user``. ``db.refresh`` тогда бросает, а чтение
+    атрибута — MissingGreenlet. Сначала пробуем refresh, при сбое читаем
+    скаляр в отдельной сессии.
+    """
+    try:
+        await db.refresh(user, ['balance_kopeks'])
+        return _balance(user)
+    except Exception as error:
+        logger.warning(
+            'Не удалось перечитать баланс после покупки; читаем отдельно',
+            user_id=user_id,
+            error=error,
+        )
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return await _read_balance_safely(user_id, fallback)
 
 
 def _retry_callback(cart: dict | None) -> str:
@@ -900,8 +1027,7 @@ async def finish_checkout(db, user, bot, amount: int, metadata: dict | None) -> 
     try:
         process = _process_single_cart if cart.get('cart_mode') else _process_legacy_generic_cart
         success = await process(db, user, cart, bot=bot, receipt=sink, notify_user=False)
-        await db.refresh(user, ['balance_kopeks'])
-        balance = _balance(user)
+        balance = await _balance_after_process(db, user, uid, balance)
         if success:
             receipt = _receipt_from(sink)
         if success and receipt is None:
@@ -912,11 +1038,7 @@ async def finish_checkout(db, user, bot, amount: int, metadata: dict | None) -> 
             await db.rollback()
         except Exception:
             pass
-        try:
-            await db.refresh(user, ['balance_kopeks'])
-            balance = _balance(user)
-        except Exception:
-            pass
+        balance = await _balance_after_process(db, user, uid, balance)
         if sink.get('debited'):
             await _mark_claim(client, claim_key, CLAIM_UNCERTAIN)
             await _notify(bot, chat_id, amount, balance, None, status='uncertain')

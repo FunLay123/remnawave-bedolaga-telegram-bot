@@ -351,17 +351,129 @@ async def test_post_commit_notifies_with_actual_granted_days(monkeypatch):
     assert bot.send_message.await_count == 2
     referee_text = bot.send_message.await_args_list[0].kwargs['text']
     referrer_text = bot.send_message.await_args_list[1].kwargs['text']
-    assert 'Вам +7 дней' in referee_text
-    assert 'Вам +3 дня к текущей подписке.' in referrer_text
+    assert 'Вам начислено <b>7 бонусных дней</b>!' in referee_text
+    assert 'Друг купил подписку!' in referrer_text
+    assert 'Ваша подписка продлена на <b>3 дня</b>.' in referrer_text
     referee_button = bot.send_message.await_args_list[0].kwargs['reply_markup'].inline_keyboard[0][0]
     referrer_button = bot.send_message.await_args_list[1].kwargs['reply_markup'].inline_keyboard[0][0]
     assert (referee_button.text, referee_button.callback_data, referee_button.icon_custom_emoji_id) == (
-        'Моя подписка',
-        'menu_subscription',
-        '5314310000531766389',
+        'Пригласить друга',
+        'menu_referrals',
+        '5343636681473935403',
     )
     assert (referrer_button.text, referrer_button.callback_data, referrer_button.icon_custom_emoji_id) == (
-        'Главное меню',
-        'back_to_menu',
-        '5314310000531766389',
+        'Пригласить ещё друга',
+        'menu_referrals',
+        '5343636681473935403',
     )
+
+
+@pytest.mark.asyncio
+async def test_post_commit_purchase_notice_with_advance_reports_total(monkeypatch):
+    """Аванс за подключение превращает остаток в «ещё N» и фактический итог."""
+
+    @asynccontextmanager
+    async def fake_session():
+        yield SimpleNamespace()
+
+    async def fake_get_user_by_id(db, user_id):
+        return SimpleNamespace(id=user_id, telegram_id=1000 + user_id, language='ru')
+
+    monkeypatch.setattr('app.database.database.AsyncSessionLocal', fake_session)
+    monkeypatch.setattr('app.database.crud.user.get_user_by_id', fake_get_user_by_id)
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    result = FirstPurchaseResult(
+        status='rewarded',
+        referee_days=10,
+        referrer_days=7,
+        referrer_advance_days=3,
+        referee_id=2,
+        referrer_id=1,
+    )
+
+    await _post_commit_effects(result, referee_id=2, bot=bot)
+
+    referrer_text = bot.send_message.await_args_list[1].kwargs['text']
+    assert 'Ваша подписка продлена ещё на <b>7 дней</b>.' in referrer_text
+    assert 'Всего за этого друга вы получили <b>10 дней</b> подписки.' in referrer_text
+
+
+@pytest.mark.asyncio
+async def test_post_commit_defers_referee_notice_to_combined_receipt(monkeypatch):
+    """При явном владельце чека покупатель получает только чек, а не ещё и №9."""
+
+    @asynccontextmanager
+    async def fake_session():
+        yield SimpleNamespace()
+
+    async def fake_get_user_by_id(db, user_id):
+        return SimpleNamespace(id=user_id, telegram_id=1000 + user_id, language='ru')
+
+    monkeypatch.setattr('app.database.database.AsyncSessionLocal', fake_session)
+    monkeypatch.setattr('app.database.crud.user.get_user_by_id', fake_get_user_by_id)
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    result = FirstPurchaseResult(
+        status='rewarded',
+        referee_days=10,
+        referrer_days=10,
+        referee_id=2,
+        referrer_id=1,
+    )
+
+    await _post_commit_effects(result, referee_id=2, bot=bot, notify_referee=False)
+
+    assert bot.send_message.await_count == 1
+    assert bot.send_message.await_args.kwargs['chat_id'] == 1001
+    assert 'Друг купил подписку!' in bot.send_message.await_args.kwargs['text']
+
+
+@pytest.mark.asyncio
+async def test_post_commit_notifies_only_side_with_days(monkeypatch):
+    """Настройки сторон независимы: нулевая сторона не получает сообщение."""
+
+    @asynccontextmanager
+    async def fake_session():
+        yield SimpleNamespace()
+
+    async def fake_get_user_by_id(db, user_id):
+        return SimpleNamespace(id=user_id, telegram_id=1000 + user_id, language='ru')
+
+    monkeypatch.setattr('app.database.database.AsyncSessionLocal', fake_session)
+    monkeypatch.setattr('app.database.crud.user.get_user_by_id', fake_get_user_by_id)
+
+    for referee_days, referrer_days, expected_chat in [(10, 0, 1002), (0, 10, 1001)]:
+        bot = SimpleNamespace(send_message=AsyncMock())
+        result = FirstPurchaseResult(
+            status='rewarded',
+            referee_days=referee_days,
+            referrer_days=referrer_days,
+            referee_id=2,
+            referrer_id=1,
+        )
+
+        await _post_commit_effects(result, referee_id=2, bot=bot)
+
+        assert bot.send_message.await_count == 1
+        assert bot.send_message.await_args.kwargs['chat_id'] == expected_chat
+
+
+@pytest.mark.asyncio
+async def test_post_commit_zero_days_sends_no_reward_notices(monkeypatch):
+    @asynccontextmanager
+    async def fake_session():
+        yield SimpleNamespace()
+
+    async def fake_get_user_by_id(db, user_id):
+        return SimpleNamespace(id=user_id, telegram_id=1000 + user_id, language='ru')
+
+    monkeypatch.setattr('app.database.database.AsyncSessionLocal', fake_session)
+    monkeypatch.setattr('app.database.crud.user.get_user_by_id', fake_get_user_by_id)
+    bot = SimpleNamespace(send_message=AsyncMock())
+
+    result = FirstPurchaseResult(status='registered', referee_id=2, referrer_id=1)
+
+    await _post_commit_effects(result, referee_id=2, bot=bot)
+
+    bot.send_message.assert_not_awaited()

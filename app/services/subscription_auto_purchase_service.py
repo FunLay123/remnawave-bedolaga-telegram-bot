@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -66,10 +66,37 @@ from app.utils.timezone import format_local_datetime
 logger = structlog.get_logger(__name__)
 
 
-def _set_receipt(receipt: dict | None, *, renewed: bool, days: int, end_date, charged: int) -> None:
+def _set_receipt(
+    receipt: dict | None,
+    *,
+    renewed: bool,
+    days: int,
+    end_date,
+    charged: int,
+    bonus_days: int = 0,
+) -> None:
     """Record what was actually charged so the invoice can report one result."""
     if receipt is not None:
-        receipt.update(renewed=renewed, days=days, end_date=end_date, charged=charged)
+        receipt.update(
+            renewed=renewed,
+            days=days,
+            end_date=end_date,
+            charged=charged,
+            bonus_days=max(0, int(bonus_days or 0)),
+        )
+
+
+def _referee_bonus_days(result, subscription_id: int | None) -> int:
+    """Фактические дни покупателя, если награда легла именно в эту подписку.
+
+    Только скаляры ``FirstPurchaseResult``: после сбоя refresh ORM-объект
+    подписки может быть expired, а чек обязан собраться и в резервной ветке.
+    """
+    if result is None or subscription_id is None:
+        return 0
+    if getattr(result, 'referee_subscription_id', None) != subscription_id:
+        return 0
+    return max(0, int(getattr(result, 'referee_days', 0) or 0))
 
 
 def _agreed_price(cart_data: dict) -> int:
@@ -329,6 +356,280 @@ async def _quarantine_cart_after_failed_refund(
             refund_status='unknown',
             cleanup_error=cleanup_error,
         )
+
+
+async def _register_first_purchase_reward(
+    *,
+    referee_id: int,
+    subscription_id: int,
+    duration_days: int,
+    paid_amount_kopeks: int,
+    source: str,
+    bot: Bot | None,
+    notify_referee: bool = True,
+):
+    """Учесть первую оплаченную покупку после фиксации подписки.
+
+    Вызывается только там, где оплата и продление уже закоммичены: сбой
+    награды не имеет права отменить покупку или запустить компенсацию. Сам
+    сервис пишет дни в отдельной сессии, поэтому его исключения здесь только
+    логируются. ``notify_referee=False`` передаётся, когда покупателю уже
+    назначен объединённый чек: отдельное №9 не отправляется.
+    """
+    try:
+        from app.services.referral_purchase_service import register_first_purchase_after_purchase
+
+        return await register_first_purchase_after_purchase(
+            referee_id=referee_id,
+            subscription_id=subscription_id,
+            duration_days=duration_days,
+            paid_amount_kopeks=paid_amount_kopeks,
+            source=source,
+            bot=bot,
+            notify_referee=notify_referee,
+        )
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.error(
+            '⚠️ Автопокупка: не удалось учесть первую покупку реферала',
+            referee_id=referee_id,
+            subscription_id=subscription_id,
+            source=source,
+            error=error,
+            exc_info=True,
+        )
+        return None
+
+
+async def _reload_after_failed_reward_refresh(
+    db: AsyncSession,
+    *,
+    user: User,
+    user_id: int,
+    subscription: Subscription,
+    subscription_id: int,
+) -> bool:
+    """Вернуть сессию и объекты в рабочее состояние после сбоя refresh.
+
+    Неудачный ``refresh`` мог оставить транзакцию аварийной, а объекты —
+    expired. Откат закрывает аварийную транзакцию, затем обе строки читаются
+    заново: дальнейший код покупателя снова может обращаться к user и
+    subscription, не падая на MissingGreenlet.
+    """
+    try:
+        await db.rollback()
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка: не удалось откатить сессию после сбоя перечитывания награды',
+            subscription_id=subscription_id,
+            error=error,
+        )
+        return False
+
+    try:
+        fresh_user = await db.get(User, user_id, populate_existing=True)
+        if fresh_user is None:
+            return False
+        try:
+            await db.refresh(subscription)
+            return True
+        except Exception:
+            fresh_subscription = await db.get(Subscription, subscription_id, populate_existing=True)
+            return fresh_subscription is not None
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка: не удалось перечитать пару после сбоя награды',
+            subscription_id=subscription_id,
+            error=error,
+        )
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                'Автопокупка: повторный rollback после сбоя награды не удался',
+                subscription_id=subscription_id,
+            )
+        return False
+
+
+async def _read_subscription_end_date_safely(
+    subscription_id: int,
+    fallback: datetime | None,
+) -> datetime | None:
+    """Прочитать срок подписки в отдельной сессии, не трогая сломанную.
+
+    Нужен только как резерв после сбоя refresh: чек не имеет права упасть
+    или показать срок без уже выданных дней.
+    """
+    try:
+        from app.database.database import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as fresh_db:
+            value = (
+                await fresh_db.execute(select(Subscription.end_date).where(Subscription.id == subscription_id))
+            ).scalar_one_or_none()
+        return value if value is not None else fallback
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка: не удалось прочитать срок подписки после сбоя награды',
+            subscription_id=subscription_id,
+            error=error,
+        )
+        return fallback
+
+
+async def _sync_panel_after_purchase(
+    *,
+    subscription_id: int,
+    user_id: int,
+    action: str,
+    reset_traffic: bool = False,
+    reset_reason: str | None = None,
+    sync_squads: bool = False,
+) -> bool:
+    """Обновить панель после покупки в ОТДЕЛЬНОЙ сессии.
+
+    ``SubscriptionService`` при ошибке панели делает ``db.rollback()`` и обычно
+    возвращает ``None`` (не исключение). В сессии покупателя такой rollback
+    экспайрит user/subscription, и последующие чек/уведомления падают на
+    MissingGreenlet, а ``finish_checkout`` уводит оплаченный заказ в
+    «неподтверждён». Своя сессия изолирует этот rollback: наша остаётся
+    рабочей независимо от ответа панели.
+
+    Возвращает ``True`` только при подтверждённом обновлении. ``None`` от
+    панели и исключения — это отказ: ставим повтор в очередь и продолжаем
+    покупку. Сброс трафика — часть покупки, поэтому helper вызывается и тогда,
+    когда подписку не удалось перечитать (награда синхронизирует только
+    награждённые подписки и не заменяет сброс трафика покупателя).
+    """
+    from app.database.database import AsyncSessionLocal
+    from app.services.remnawave_retry_queue import remnawave_retry_queue
+
+    result = None
+    try:
+        async with AsyncSessionLocal() as panel_db:
+            subscription = await panel_db.get(Subscription, subscription_id)
+            if subscription is None:
+                logger.warning(
+                    '⚠️ Автопокупка: подписка исчезла до обновления панели',
+                    subscription_id=subscription_id,
+                    user_id=user_id,
+                )
+            else:
+                panel = SubscriptionService()
+                if action == 'create':
+                    result = await panel.create_remnawave_user(
+                        panel_db,
+                        subscription,
+                        reset_traffic=reset_traffic,
+                        reset_reason=reset_reason,
+                    )
+                else:
+                    result = await panel.update_remnawave_user(
+                        panel_db,
+                        subscription,
+                        reset_traffic=reset_traffic,
+                        reset_reason=reset_reason,
+                        sync_squads=sync_squads,
+                    )
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.error(
+            '⚠️ Автопокупка: ошибка обновления панели после покупки',
+            subscription_id=subscription_id,
+            user_id=user_id,
+            action=action,
+            error=error,
+            exc_info=True,
+        )
+        result = None
+
+    if result is None:
+        # Панель не подтвердила обновление (None после её rollback или
+        # исключение). Повтор безопасен: он перечитает подписку из базы.
+        logger.warning(
+            '⚠️ Автопокупка: панель не подтвердила обновление после покупки — повтор поставлен в очередь',
+            subscription_id=subscription_id,
+            user_id=user_id,
+            action=action,
+        )
+        remnawave_retry_queue.enqueue(
+            subscription_id=subscription_id,
+            user_id=user_id,
+            action=action,
+        )
+        return False
+    return True
+
+
+async def _apply_first_purchase_reward(
+    db: AsyncSession,
+    user: User,
+    subscription: Subscription,
+    result,
+    *,
+    user_id: int,
+    subscription_id: int,
+    paid_end_date: datetime | None,
+    label: str,
+) -> tuple[datetime | None, bool]:
+    """Перечитать подписку после награды и вернуть безопасный срок.
+
+    ``end_date`` снимается скаляром ДО refresh (``paid_end_date``) и уточняется
+    после награды. Второе значение — можно ли дальше пользоваться ORM-объектом
+    этой сессии. ``False`` означает: refresh не удался даже после отката,
+    панель и уведомления по объекту вызывать нельзя (награда синхронизировала
+    подписку в своей сессии), а чек собирается из скаляров.
+    """
+    if result is None or getattr(result, 'status', None) != 'rewarded':
+        return paid_end_date, True
+
+    # Только скаляры: после сбоя refresh даже getattr по expired-объекту бросает.
+    reward_days = 0
+    if getattr(result, 'referee_subscription_id', None) == subscription_id:
+        reward_days = int(getattr(result, 'referee_days', 0) or 0)
+    fallback_end_date = paid_end_date
+    if paid_end_date is not None and reward_days > 0:
+        fallback_end_date = paid_end_date + timedelta(days=reward_days)
+
+    try:
+        await db.refresh(subscription)
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка: не удалось перечитать подписку после реферальной награды',
+            label=label,
+            subscription_id=subscription_id,
+            error=error,
+        )
+        reloaded = await _reload_after_failed_reward_refresh(
+            db,
+            user=user,
+            user_id=user_id,
+            subscription=subscription,
+            subscription_id=subscription_id,
+        )
+        if reloaded:
+            try:
+                return subscription.end_date, True
+            except Exception as read_error:  # pragma: no cover - defensive logging
+                logger.warning(
+                    '⚠️ Автопокупка: подписка перечитана, но срок недоступен',
+                    label=label,
+                    subscription_id=subscription_id,
+                    error=read_error,
+                )
+        end_date = await _read_subscription_end_date_safely(subscription_id, fallback_end_date)
+        return end_date, False
+
+    try:
+        return subscription.end_date, True
+    except Exception as error:  # pragma: no cover - defensive logging
+        logger.warning(
+            '⚠️ Автопокупка: срок подписки недоступен после перечитывания награды',
+            label=label,
+            subscription_id=subscription_id,
+            error=error,
+        )
+        end_date = await _read_subscription_end_date_safely(subscription_id, fallback_end_date)
+        return end_date, False
 
 
 async def _prepare_auto_extend_context(
@@ -918,40 +1219,86 @@ async def _auto_extend_subscription(
             exc_info=True,
         )
 
-    subscription_service = SubscriptionService()
-    # Сброс трафика: при смене тарифа — по RESET_TRAFFIC_ON_TARIFF_SWITCH, при оплате — по RESET_TRAFFIC_ON_PAYMENT
+    # Первая оплаченная покупка реферала: списание с баланса и продление уже
+    # закоммичены. Хук стоит вне компенсации — его сбой не отменяет покупку, а
+    # награда пишется в отдельной сессии и не зависит от этой транзакции.
+    # Скаляры снимаются ДО перечитывания: после сбоя refresh ORM-объект может
+    # быть expired, и даже getattr по нему бросит исключение.
+    subscription_id = updated_subscription.id
+    paid_end_date = updated_subscription.end_date
+    first_purchase_result = await _register_first_purchase_reward(
+        referee_id=user_id,
+        subscription_id=subscription_id,
+        duration_days=prepared.period_days,
+        paid_amount_kopeks=prepared.price_kopeks,
+        source='auto_checkout_extend',
+        bot=bot,
+        notify_referee=receipt is None,
+    )
+    end_date_for_receipt, subscription_reloaded = await _apply_first_purchase_reward(
+        db,
+        user,
+        updated_subscription,
+        first_purchase_result,
+        user_id=user_id,
+        subscription_id=subscription_id,
+        paid_end_date=paid_end_date,
+        label='продление',
+    )
+    referee_bonus_days = _referee_bonus_days(first_purchase_result, subscription_id)
+    # Сброс трафика: при смене тарифа — по RESET_TRAFFIC_ON_TARIFF_SWITCH, при оплате — по RESET_TRAFFIC_ON_PAYMENT.
+    # Панель обновляется в отдельной сессии: её rollback при ошибке не должен
+    # экспайрить user/subscription этой сессии. Вызов идёт и в резервной ветке:
+    # сброс трафика — обязательная часть покупки, а награда синхронизирует
+    # только награждённые подписки (при referee_days=0 покупатель не входит).
     if is_tariff_change:
         should_reset_traffic = settings.RESET_TRAFFIC_ON_TARIFF_SWITCH
     else:
         should_reset_traffic = settings.RESET_TRAFFIC_ON_PAYMENT
-    try:
-        await subscription_service.update_remnawave_user(
-            db,
-            updated_subscription,
-            reset_traffic=should_reset_traffic,
-            reset_reason='смена тарифа' if is_tariff_change else 'продление подписки',
-            sync_squads=True,
-        )
-    except Exception as error:  # pragma: no cover - defensive logging
-        logger.error(
-            '⚠️ Автопокупка: не удалось обновить RemnaWave пользователя после продления',
-            format_user_id=_format_user_id(user),
-            error=error,
-        )
-        from app.services.remnawave_retry_queue import remnawave_retry_queue
+    await _sync_panel_after_purchase(
+        subscription_id=subscription_id,
+        user_id=user_id,
+        action='update',
+        reset_traffic=should_reset_traffic,
+        reset_reason='смена тарифа' if is_tariff_change else 'продление подписки',
+        sync_squads=True,
+    )
 
-        if hasattr(updated_subscription, 'id') and hasattr(updated_subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
-                subscription_id=updated_subscription.id,
-                user_id=updated_subscription.user_id,
-                action='update',
+    if not subscription_reloaded:
+        # Покупка и продление уже в базе. Чек собирается из скаляров, корзина
+        # чистится по id; панель уже обновлена отдельной сессией. Уведомления
+        # по expired-объекту не отправляем. Возвращаем успех, иначе
+        # finish_checkout уведёт оплаченный заказ в CLAIM_UNCERTAIN.
+        _set_receipt(
+            receipt,
+            renewed=not was_trial,
+            days=prepared.period_days,
+            end_date=end_date_for_receipt,
+            charged=prepared.price_kopeks,
+            bonus_days=referee_bonus_days,
+        )
+        try:
+            await _delete_cart_for_subscription(user_id, cart_data)
+            await clear_subscription_checkout_draft(user_id)
+        except Exception as cleanup_error:  # pragma: no cover - defensive logging
+            logger.warning(
+                '⚠️ Автопокупка: не удалось очистить корзину после продления без перечитанной подписки',
+                subscription_id=subscription_id,
+                error=cleanup_error,
             )
+        logger.warning(
+            '⚠️ Автопокупка: продление зафиксировано, подписка не перечитана — уведомления пропущены',
+            label='продление',
+            user_id=user_id,
+            subscription_id=subscription_id,
+        )
+        return True
 
     # Post-commit cleanup is best effort: the renewal is already durable, so a
     # Redis/FSM error here must not be reported as a failed purchase.
     try:
-        await _delete_cart_for_subscription(user.id, cart_data)
-        await clear_subscription_checkout_draft(user.id)
+        await _delete_cart_for_subscription(user_id, cart_data)
+        await clear_subscription_checkout_draft(user_id)
     except Exception as error:  # pragma: no cover - defensive logging
         logger.warning(
             '⚠️ Автопокупка: не удалось очистить корзину после продления',
@@ -964,7 +1311,9 @@ async def _auto_extend_subscription(
         prepared.period_days,
         getattr(user, 'language', 'ru'),
     )
-    new_end_date = updated_subscription.end_date
+    # end_date_for_receipt снят скаляром; после перечитывания он равен сроку в
+    # базе, после сбоя — безопасному резерву (оплаченный срок + дни награды).
+    new_end_date = end_date_for_receipt
     end_date_label = format_local_datetime(new_end_date, '%d.%m.%Y %H:%M')
     # Trial conversion is the first paid activation, not a renewal.
     _set_receipt(
@@ -973,6 +1322,7 @@ async def _auto_extend_subscription(
         days=prepared.period_days,
         end_date=new_end_date,
         charged=prepared.price_kopeks,
+        bonus_days=referee_bonus_days,
     )
 
     # Уведомление администраторам (не зависит от наличия bot)
@@ -1048,8 +1398,8 @@ async def _auto_extend_subscription(
     # Send WebSocket notification to cabinet frontend
     try:
         await notify_user_subscription_renewed(
-            user_id=user.id,
-            subscription_id=subscription.id if subscription else None,
+            user_id=user_id,
+            subscription_id=subscription_id,
             new_expires_at=new_end_date,
             amount_kopeks=prepared.price_kopeks,
         )
@@ -1425,37 +1775,81 @@ async def _auto_purchase_tariff(
         )
         transaction = None
 
-    # Обновляем Remnawave
-    # При покупке тарифа ВСЕГДА сбрасываем трафик в панели
-    try:
-        subscription_service = SubscriptionService()
-        await subscription_service.create_remnawave_user(
-            db,
-            subscription,
-            reset_traffic=True,
-            reset_reason='покупка тарифа',
+    # Первая оплаченная покупка реферала: списание и подписка (создание или
+    # продление) уже закоммичены, поэтому хук идёт вне компенсации. Награда
+    # пишется в отдельной сессии и не откатывает покупку при своём сбое.
+    # Скаляры снимаются ДО перечитывания: после сбоя refresh ORM-объект может
+    # быть expired, и даже getattr по нему бросит исключение.
+    subscription_id = subscription.id
+    paid_end_date = subscription.end_date
+    first_purchase_result = await _register_first_purchase_reward(
+        referee_id=user_id,
+        subscription_id=subscription_id,
+        duration_days=period_days,
+        paid_amount_kopeks=final_price,
+        source='auto_checkout_tariff',
+        bot=bot,
+        notify_referee=receipt is None,
+    )
+    end_date_for_receipt, subscription_reloaded = await _apply_first_purchase_reward(
+        db,
+        user,
+        subscription,
+        first_purchase_result,
+        user_id=user_id,
+        subscription_id=subscription_id,
+        paid_end_date=paid_end_date,
+        label='покупка тарифа',
+    )
+    referee_bonus_days = _referee_bonus_days(first_purchase_result, subscription_id)
+    renewed_receipt = bool(existing_subscription) and not was_trial_conversion
+    # Панель — в отдельной сессии: её rollback при ошибке не экспайрит нашу.
+    # Вызов идёт и в резервной ветке: сброс трафика обязателен, а награда
+    # синхронизирует только награждённые подписки (при referee_days=0 —
+    # не покупателя).
+    await _sync_panel_after_purchase(
+        subscription_id=subscription_id,
+        user_id=user_id,
+        action='create',
+        reset_traffic=True,
+        reset_reason='покупка тарифа',
+    )
+    if not subscription_reloaded:
+        # Подписка уже в базе, чек собирается из скаляров, корзина чистится по
+        # id. Уведомления по expired-объекту не отправляем; панель уже
+        # обновлена. Успех обязателен, иначе finish_checkout уведёт оплаченный
+        # заказ в CLAIM_UNCERTAIN.
+        _set_receipt(
+            receipt,
+            renewed=renewed_receipt,
+            days=period_days,
+            end_date=end_date_for_receipt,
+            charged=final_price,
+            bonus_days=referee_bonus_days,
         )
-    except Exception as error:
-        logger.warning(
-            '⚠️ Автопокупка тарифа: не удалось обновить Remnawave для пользователя',
-            format_user_id=_format_user_id(user),
-            error=error,
-        )
-        from app.services.remnawave_retry_queue import remnawave_retry_queue
-
-        if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
-                subscription_id=subscription.id,
-                user_id=subscription.user_id,
-                action='create',
+        try:
+            await _delete_cart_for_subscription(user_id, cart_data)
+            await clear_subscription_checkout_draft(user_id)
+        except Exception as cleanup_error:  # pragma: no cover - defensive logging
+            logger.warning(
+                '⚠️ Автопокупка тарифа: не удалось очистить корзину без перечитанной подписки',
+                subscription_id=subscription_id,
+                error=cleanup_error,
             )
+        logger.warning(
+            '⚠️ Автопокупка тарифа: покупка зафиксирована, подписка не перечитана — уведомления пропущены',
+            label='покупка тарифа',
+            user_id=user_id,
+            subscription_id=subscription_id,
+        )
+        return True
 
     # Очищаем корзину (per-subscription if subscription_id is in cart).
     # Post-commit cleanup is best effort: the purchase is already durable, so a
     # Redis/FSM error here must not be reported as a failed purchase.
     try:
-        await _delete_cart_for_subscription(user.id, cart_data)
-        await clear_subscription_checkout_draft(user.id)
+        await _delete_cart_for_subscription(user_id, cart_data)
+        await clear_subscription_checkout_draft(user_id)
     except Exception as error:  # pragma: no cover - defensive logging
         logger.warning(
             '⚠️ Автопокупка тарифа: не удалось очистить корзину после покупки',
@@ -1465,10 +1859,11 @@ async def _auto_purchase_tariff(
     # Триал→платный = активация, не продление.
     _set_receipt(
         receipt,
-        renewed=bool(existing_subscription) and not was_trial_conversion,
+        renewed=renewed_receipt,
         days=period_days,
-        end_date=subscription.end_date if subscription else None,
+        end_date=end_date_for_receipt,
         charged=final_price,
+        bonus_days=referee_bonus_days,
     )
 
     # Уведомление администраторам (не зависит от наличия bot)
@@ -1543,17 +1938,17 @@ async def _auto_purchase_tariff(
         if existing_subscription:
             # Renewal of existing subscription
             await notify_user_subscription_renewed(
-                user_id=user.id,
-                subscription_id=subscription.id if subscription else None,
-                new_expires_at=subscription.end_date,
+                user_id=user_id,
+                subscription_id=subscription_id,
+                new_expires_at=end_date_for_receipt,
                 amount_kopeks=final_price,
             )
         else:
             # New subscription activation
             await notify_user_subscription_activated(
-                user_id=user.id,
-                subscription_id=subscription.id if subscription else None,
-                expires_at=subscription.end_date,
+                user_id=user_id,
+                subscription_id=subscription_id,
+                expires_at=end_date_for_receipt,
                 tariff_name=tariff.name,
             )
     except Exception as ws_error:
@@ -3991,6 +4386,40 @@ async def resume_addon_cart(
     return await _process_single_cart(db, user, cart_data, bot=bot, manual=True)
 
 
+async def _reload_user_for_next_cart(db: AsyncSession, user: User, user_id: int) -> User | None:
+    """Вернуть рабочего пользователя перед очередной корзиной автообхода.
+
+    Предыдущая корзина могла завершиться аварийным ``rollback`` после сбоя
+    refresh: сессия остаётся рабочей, но все объекты expired, и обращение к
+    ``user.id`` бросает MissingGreenlet. Перечитываем только expired объект;
+    обычный путь не делает лишних запросов. ``None`` — объект не восстановлен,
+    такую корзину нужно пропустить, не срывая остальные.
+    """
+    try:
+        state = inspect(user)
+    except Exception:
+        # Не ORM-объект (unit-тесты с моками): считаем рабочим.
+        return user
+    if not state.expired and not state.detached:
+        return user
+    try:
+        return await db.get(User, user_id, populate_existing=True)
+    except Exception as error:
+        logger.warning(
+            '⚠️ Автопокупка: не удалось перечитать пользователя перед корзиной',
+            user_id=user_id,
+            error=error,
+        )
+        try:
+            await db.rollback()
+        except Exception:
+            logger.exception(
+                'Автопокупка: rollback перед следующей корзиной не удался',
+                user_id=user_id,
+            )
+        return None
+
+
 async def auto_purchase_saved_cart_after_topup(
     db: AsyncSession,
     user: User,
@@ -4011,10 +4440,14 @@ async def auto_purchase_saved_cart_after_topup(
     if not user or not getattr(user, 'id', None):
         return False
 
+    # Скаляр до обработки: после покупки сессия может остаться с expired user
+    # (откат панельной/реферальной сессии), и user.id уже не прочитать.
+    user_id = user.id
+
     # Check for explicit global gift_purchase cart first (isolated from subscription carts)
-    global_cart = await user_cart_service.get_user_cart(user.id)
+    global_cart = await user_cart_service.get_user_cart(user_id)
     if global_cart and (global_cart.get('cart_mode') == 'gift_purchase' or global_cart.get('mode') == 'gift_purchase'):
-        has_fresh_intent = await user_cart_service.has_topup_intent(user.id)
+        has_fresh_intent = await user_cart_service.has_topup_intent(user_id)
         if not has_fresh_intent:
             logger.info(
                 'Автопокупка подарка: пропуск — нет свежего намерения пополнить ради корзины',
@@ -4024,8 +4457,8 @@ async def auto_purchase_saved_cart_after_topup(
 
         succeeded = await _auto_purchase_gift(db, user, global_cart, bot=bot)
         if succeeded:
-            await user_cart_service.clear_topup_intent(user.id)
-            await user_cart_service.delete_user_cart(user.id)
+            await user_cart_service.clear_topup_intent(user_id)
+            await user_cart_service.delete_user_cart(user_id)
         return succeeded
 
     # Collect all carts: per-subscription + global (deduplicated)
@@ -4033,7 +4466,7 @@ async def auto_purchase_saved_cart_after_topup(
     seen_subscription_ids: set[int] = set()
 
     # 1. Per-subscription carts (multi-tariff safe)
-    per_sub_carts = await user_cart_service.get_all_subscription_carts(user.id)
+    per_sub_carts = await user_cart_service.get_all_subscription_carts(user_id)
     for cart in per_sub_carts:
         sub_id = _safe_int(cart.get('subscription_id'))
         if sub_id:
@@ -4073,7 +4506,7 @@ async def auto_purchase_saved_cart_after_topup(
     # гасим только при УСПЕШНОЙ покупке (ниже), чтобы частичное пополнение могло
     # до-сработать со следующего пополнения. Нет метки — пополнение было ради
     # другого (подарок, просто деньги, забытая корзина): корзину НЕ трогаем.
-    has_fresh_intent = await user_cart_service.has_topup_intent(user.id)
+    has_fresh_intent = await user_cart_service.has_topup_intent(user_id)
     if not has_fresh_intent:
         logger.info(
             'Автопокупка: пропуск — нет свежего намерения пополнить ради корзины',
@@ -4090,6 +4523,18 @@ async def auto_purchase_saved_cart_after_topup(
 
     any_succeeded = False
     for cart_data in carts_to_process:
+        # Предыдущая корзина могла оставить expired user (аварийный rollback
+        # после сбоя refresh). Перечитываем до обращения к user.id, иначе
+        # MissingGreenlet прервёт обработку остальных корзин.
+        fresh_user = await _reload_user_for_next_cart(db, user, user_id)
+        if fresh_user is None:
+            logger.warning(
+                'Автопокупка: корзина пропущена — пользователь не перечитан',
+                user_id=user_id,
+                cart_subscription_id=_safe_int(cart_data.get('subscription_id')),
+            )
+            continue
+        user = fresh_user
         cart_mode = cart_data.get('cart_mode') or cart_data.get('mode')
 
         # For non-mode carts (legacy generic purchase), handle separately below
@@ -4108,7 +4553,7 @@ async def auto_purchase_saved_cart_after_topup(
     # неуспехе (например, частичное пополнение всё ещё меньше цены) метка остаётся
     # в пределах TTL, чтобы следующее пополнение могло до-завершить покупку.
     if any_succeeded:
-        await user_cart_service.clear_topup_intent(user.id)
+        await user_cart_service.clear_topup_intent(user_id)
 
     return any_succeeded
 
@@ -4179,6 +4624,12 @@ async def _process_legacy_generic_cart(
         return False
 
     purchase_service = prepared.service
+    # Снимок до списания: после сбоя refresh сессия откатывается и объект user
+    # становится expired. Дальше нужны только скаляры.
+    user_id = user.id
+    user_telegram_id = getattr(user, 'telegram_id', None)
+    user_language = getattr(user, 'language', 'ru')
+    format_user_id = _format_user_id(user)
 
     # Pessimistic by default: if submit_purchase raises after the debit was
     # committed, the invoice must not release its claim and retry a second
@@ -4191,27 +4642,28 @@ async def _process_legacy_generic_cart(
             db,
             prepared.context,
             pricing,
+            bot=bot,
+            notify_referee=receipt is None,
+            allow_stale_result=receipt is not None,
         )
     except PurchaseBalanceError:
         if receipt is not None:
             receipt['debited'] = False
-        logger.info(
-            'Автопокупка: баланс пользователя изменился и стал недостаточным', format_user_id=_format_user_id(user)
-        )
+        logger.info('Автопокупка: баланс пользователя изменился и стал недостаточным', format_user_id=format_user_id)
         return False
     except PurchaseValidationError as error:
         if receipt is not None:
             receipt['debited'] = False
         logger.error(
             'Автопокупка: не удалось подтвердить корзину пользователя',
-            format_user_id=_format_user_id(user),
+            format_user_id=format_user_id,
             error=error,
         )
         return False
     except Exception as error:  # pragma: no cover - defensive logging
         logger.error(
             'Автопокупка: ошибка оформления подписки для пользователя',
-            format_user_id=_format_user_id(user),
+            format_user_id=format_user_id,
             error=error,
             exc_info=True,
         )
@@ -4223,56 +4675,76 @@ async def _process_legacy_generic_cart(
             pass
         return False
 
-    await _delete_cart_for_subscription(user.id, cart_data)
-    await clear_subscription_checkout_draft(user.id)
+    await _delete_cart_for_subscription(user_id, cart_data)
+    await clear_subscription_checkout_draft(user_id)
 
+    fallback = purchase_result.get('receipt_fallback') or {}
     subscription = purchase_result.get('subscription')
     transaction = purchase_result.get('transaction')
     was_trial_conversion = purchase_result.get('was_trial_conversion', False)
-    texts = get_texts(getattr(user, 'language', 'ru'))
+    first_purchase_result = purchase_result.get('first_purchase_result')
+    texts = get_texts(user_language)
+    if fallback:
+        subscription_id = fallback.get('subscription_id')
+        subscription_tariff_id = fallback.get('tariff_id')
+        end_date = fallback.get('end_date')
+        renewed = bool(fallback.get('renewed'))
+    else:
+        subscription_id = getattr(subscription, 'id', None)
+        subscription_tariff_id = getattr(subscription, 'tariff_id', None)
+        end_date = getattr(subscription, 'end_date', None)
+        renewed = bool(prepared.context.subscription) and not was_trial_conversion
     _set_receipt(
         receipt,
-        renewed=bool(prepared.context.subscription) and not was_trial_conversion,
+        renewed=renewed,
         days=selection.period.days,
-        end_date=subscription.end_date if subscription else None,
+        end_date=end_date,
         charged=pricing.final_total,
+        bonus_days=_referee_bonus_days(first_purchase_result, subscription_id),
     )
 
     if bot:
-        try:
-            notification_service = AdminNotificationService(bot)
-            await notification_service.send_subscription_purchase_notification(
-                db,
-                user,
-                subscription,
-                transaction,
-                selection.period.days,
-                was_trial_conversion,
-                purchase_type='renewal',
+        if fallback:
+            logger.warning(
+                'Автопокупка: покупка зафиксирована, подписка не перечитана — админ-уведомление пропущено',
+                format_user_id=format_user_id,
+                subscription_id=subscription_id,
             )
-        except Exception as error:  # pragma: no cover - defensive logging
-            logger.error(
-                'Автопокупка: не удалось отправить уведомление админам',
-                format_user_id=_format_user_id(user),
-                error=error,
-            )
+        else:
+            try:
+                notification_service = AdminNotificationService(bot)
+                await notification_service.send_subscription_purchase_notification(
+                    db,
+                    user,
+                    subscription,
+                    transaction,
+                    selection.period.days,
+                    was_trial_conversion,
+                    purchase_type='renewal',
+                )
+            except Exception as error:  # pragma: no cover - defensive logging
+                logger.error(
+                    'Автопокупка: не удалось отправить уведомление админам',
+                    format_user_id=format_user_id,
+                    error=error,
+                )
 
         # Send user notification only for Telegram users
-        if notify_user and user.telegram_id and settings.is_notifications_enabled():
+        if notify_user and user_telegram_id and settings.is_notifications_enabled():
             try:
                 period_label = format_period_description(
                     selection.period.days,
-                    getattr(user, 'language', 'ru'),
+                    user_language,
                 )
                 auto_message = texts.t(
                     'AUTO_PURCHASE_SUBSCRIPTION_SUCCESS',
                     '✅ Subscription purchased automatically after balance top-up ({period}).',
                 ).format(period=period_label)
-                if settings.is_multi_tariff_enabled() and subscription and getattr(subscription, 'tariff_id', None):
+                if settings.is_multi_tariff_enabled() and subscription_tariff_id:
                     try:
                         from app.database.crud.tariff import get_tariff_by_id as _get_tariff_label
 
-                        _t = await _get_tariff_label(db, subscription.tariff_id)
+                        _t = await _get_tariff_label(db, subscription_tariff_id)
                         if _t:
                             auto_message += f'\n📦 Тариф: «{_t.name}»'
                     except Exception:
@@ -4291,7 +4763,7 @@ async def _process_legacy_generic_cart(
                 keyboard = _notification_nav_keyboard(texts)
 
                 await bot.send_message(
-                    chat_id=user.telegram_id,
+                    chat_id=user_telegram_id,
                     text=style_notification_text(full_message),
                     reply_markup=keyboard,
                     parse_mode='HTML',
@@ -4299,14 +4771,15 @@ async def _process_legacy_generic_cart(
             except Exception as error:  # pragma: no cover - defensive logging
                 logger.error(
                     'Автопокупка: не удалось уведомить пользователя',
-                    telegram_id=user.telegram_id or user.id,
+                    telegram_id=user_telegram_id,
                     error=error,
                 )
 
     logger.info(
         'Автопокупка: подписка оформлена для пользователя',
         days=selection.period.days,
-        format_user_id=_format_user_id(user),
+        format_user_id=format_user_id,
+        stale_receipt=bool(fallback),
     )
 
     # Send WebSocket notification to cabinet frontend
@@ -4314,23 +4787,23 @@ async def _process_legacy_generic_cart(
         if was_trial_conversion:
             # Trial conversion = activation
             await notify_user_subscription_activated(
-                user_id=user.id,
-                subscription_id=subscription.id if subscription else None,
-                expires_at=subscription.end_date if subscription else None,
+                user_id=user_id,
+                subscription_id=subscription_id,
+                expires_at=end_date,
                 tariff_name='',
             )
         else:
             # Regular purchase = renewal or new activation
             await notify_user_subscription_renewed(
-                user_id=user.id,
-                subscription_id=subscription.id if subscription else None,
-                new_expires_at=subscription.end_date if subscription else None,
+                user_id=user_id,
+                subscription_id=subscription_id,
+                new_expires_at=end_date,
                 amount_kopeks=pricing.final_total,
             )
     except Exception as ws_error:
         logger.warning(
             'Автопокупка: не удалось отправить WS уведомление',
-            format_user_id=_format_user_id(user),
+            format_user_id=format_user_id,
             ws_error=ws_error,
         )
 

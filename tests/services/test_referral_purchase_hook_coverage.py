@@ -11,6 +11,7 @@ EXPECTED_FILES = {
     'app/handlers/menu.py',
     'app/services/subscription_purchase_service.py',
     'app/services/subscription_renewal_service.py',
+    'app/services/subscription_auto_purchase_service.py',
     'app/services/payment/stars.py',
     'app/services/payment/yookassa.py',
     'app/services/payment/lava.py',
@@ -215,6 +216,43 @@ def test_tariff_purchase_function_body_registers_first_purchase(
     assert _keyword_expression(hook, 'duration_days') == duration_days
     assert _keyword_expression(hook, 'paid_amount_kopeks') == paid_amount_kopeks
     assert _keyword_expression(hook, 'source') == repr(source)
+
+
+AUTO_PURCHASE_FILE = 'app/services/subscription_auto_purchase_service.py'
+
+
+@pytest.mark.parametrize(
+    ('function_name', 'source'),
+    [
+        ('_auto_extend_subscription', 'auto_checkout_extend'),
+        ('_auto_purchase_tariff', 'auto_checkout_tariff'),
+    ],
+)
+def test_auto_checkout_carts_register_first_purchase_after_commit(function_name: str, source: str) -> None:
+    """Обе корзины автопокупки — те же платные покупки, а не только UI-пути.
+
+    Хук вызывается в теле обработчика после явного коммита подписки и до
+    подготовки чека: чек остаётся оплаченным периодом, а дата окончания —
+    с бонусными днями.
+    """
+    function = _function_node(AUTO_PURCHASE_FILE, function_name)
+    body = _function_source(AUTO_PURCHASE_FILE, function_name)
+
+    registrations = _calls(function, ('_register_first_purchase_reward',))
+    assert len(registrations) == 1, f'{function_name}: ожидается один вызов награды'
+    registration = registrations[0]
+    assert _keyword_expression(registration, 'source') == repr(source)
+    assert _keyword_expression(registration, 'duration_days') in {'prepared.period_days', 'period_days'}
+    assert _keyword_expression(registration, 'paid_amount_kopeks') in {'prepared.price_kopeks', 'final_price'}
+
+    except_nodes = _nodes_inside_except_handlers(function)
+    commits = [call for call in _calls(function, ('commit',)) if id(call) not in except_nodes]
+    assert commits, f'{function_name}: не найден коммит подписки'
+    assert registration.lineno > max(call.lineno for call in commits)
+
+    assert body.index('_register_first_purchase_reward(') < body.index('_set_receipt(')
+    helper = _function_source(AUTO_PURCHASE_FILE, '_register_first_purchase_reward')
+    assert FIRST_PURCHASE_HOOK in helper
 
 
 def _enclosing_ifs(function: ast.AST, target: ast.AST) -> list[ast.If]:

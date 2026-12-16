@@ -861,67 +861,62 @@ async def process_referral_registration(db: AsyncSession, new_user_id: int, refe
                 await _retry_first_purchase_marker_best_effort(new_user_id, referrer_id)
 
             if bot:
-                from app.utils.pricing_utils import _pluralize_days_ru
+                from aiogram.types import InlineKeyboardMarkup
 
-                trial_already_used = new_user.is_trial_already_used()
-
-                trial_bonus_days = settings.REFERRAL_TRIAL_BONUS_DAYS
-                welcome_message = (
-                    f'<tg-emoji emoji-id="5359415772844152891">🎉</tg-emoji> <b>Добро пожаловать!</b>\n\n'
-                    f'Вы перешли по реферальной ссылке пользователя '
-                    f'<b>{html.escape(referrer.full_name)}</b>!'
+                from app.utils.referral_ui import (
+                    ICON_HOME_ID,
+                    ICON_LIST_ID,
+                    build_referee_welcome_notice,
+                    build_referrer_registration_notice,
+                    notification_button,
+                    resolve_trial_base_days,
                 )
-                # Обещать бонус к пробному периоду можно, только если триал
-                # этому человеку действительно доступен. Выключенная программа,
-                # нулевая длительность, запрет триала для его способа входа или
-                # уже использованный триал делают обещание невыполнимым — тогда
-                # шлём нейтральное приветствие без строки о бонусе.
-                if (
-                    trial_bonus_days > 0
-                    and not trial_already_used
-                    and settings.is_referral_program_enabled()
+                from app.utils.user_utils import referral_display_name
+
+                rewards_enabled = settings.is_referral_program_enabled()
+                trial_available = bool(
+                    rewards_enabled
+                    and settings.REFERRAL_TRIAL_BONUS_DAYS > 0
                     and settings.TRIAL_DURATION_DAYS > 0
+                    and not new_user.is_trial_already_used()
                     and not settings.is_trial_disabled_for_user(getattr(new_user, 'auth_type', None))
-                ):
-                    welcome_message += f'\n\n<tg-emoji emoji-id="5235695112419303615">🎁</tg-emoji> Вам +{trial_bonus_days} {_pluralize_days_ru(trial_bonus_days)} к пробному периоду.'
+                )
+                # База триала — по действующему тарифу. Нужна только когда
+                # строка о триале действительно показывается.
+                trial_base_days = await resolve_trial_base_days(db, new_user) if trial_available else None
+                welcome_message = build_referee_welcome_notice(
+                    referral_display_name(referrer),
+                    trial_base_days=trial_base_days,
+                    trial_available=trial_available,
+                    purchase_possible=not already_paid,
+                    rewards_enabled=rewards_enabled,
+                )
                 await send_referral_notification(
                     bot,
                     new_user.telegram_id,
                     welcome_message,
                     user=new_user,
                     notification_type=NotificationType.REFERRAL_WELCOME,
-                    referrer_name=referrer.full_name,
+                    referrer_name=referral_display_name(referrer),
                 )
 
-                first_purchase_referrer_days = settings.get_referral_first_purchase_referrer_days()
-                inviter_message = (
-                    f'<tg-emoji emoji-id="5235695112419303615">👥</tg-emoji> <b>Новый реферал!</b>\n\n'
-                    f'По вашей ссылке зарегистрировался '
-                    f'<b>{html.escape(new_user.full_name)}</b>!'
+                inviter_message = build_referrer_registration_notice(
+                    referral_display_name(new_user),
+                    purchase_possible=not already_paid,
+                    rewards_enabled=rewards_enabled,
                 )
-                # Обещание невыполнимо при нулевом бонусе или выключенной
-                # программе; маркер уже оплаченной покупки тоже делает его
-                # ложным — пригласившему уходит нейтральное уведомление.
-                if not already_paid and first_purchase_referrer_days > 0 and settings.is_referral_program_enabled():
-                    inviter_message += (
-                        f'\n\nКогда он впервые купит подписку от '
-                        f'{settings.REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS} дней, '
-                        f'вы получите +{first_purchase_referrer_days} '
-                        f'{_pluralize_days_ru(first_purchase_referrer_days)}.'
-                    )
-                from app.localization.texts import get_texts
-                from app.utils.miniapp_buttons import build_notification_main_menu_keyboard
-
-                referrer_texts = get_texts(getattr(referrer, 'language', 'ru'))
                 await send_referral_notification(
                     bot,
                     referrer.telegram_id,
                     inviter_message,
                     user=referrer,
-                    referral_name=new_user.full_name,
+                    referral_name=referral_display_name(new_user),
                     notification_type=NotificationType.REFERRAL_REGISTERED,
-                    reply_markup=build_notification_main_menu_keyboard(
-                        referrer_texts.t('MAIN_MENU_BUTTON', 'Главное меню')
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [notification_button('Мои рефералы', 'referral_list', ICON_LIST_ID, primary=True)],
+                            [notification_button('Главное меню', 'back_to_menu', ICON_HOME_ID)],
+                        ]
                     ),
                 )
 

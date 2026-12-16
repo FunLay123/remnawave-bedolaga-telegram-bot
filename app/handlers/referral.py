@@ -22,9 +22,22 @@ from app.services.referral_withdrawal_service import referral_withdrawal_service
 from app.states import ReferralWithdrawalStates
 from app.utils.photo_message import edit_or_answer_photo
 from app.utils.referral_ui import (
+    ICON_CHECK,
+    ICON_CHECK_GIFT,
+    ICON_CONNECT,
+    ICON_LIST,
+    ICON_PEOPLE,
+    ICON_TRIAL,
+    _days_word,
+    back_button,
     build_days_only_referral_screen,
     ensure_subscriptions_loaded,
+    has_eligible_subscription,
+    invite_pitch,
     is_trial_available_for_referral,
+    load_connection_bonus,
+    resolve_trial_base_days,
+    share_button,
 )
 from app.utils.user_utils import (
     get_detailed_referral_list,
@@ -77,26 +90,18 @@ async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: A
         bot_username = (await callback.bot.get_me()).username
         bot_referral_link = settings.get_bot_referral_link(db_user.referral_code, bot_username)
         summary = await get_user_referral_summary(db, db_user.id)
-        connection_bonus = None
-        if settings.is_referral_connection_bonus_enabled():
-            from app.services.referral_connection_service import referral_connection_service
-
-            try:
-                connection_bonus = await referral_connection_service.get_bonus_status(db, db_user.id)
-            except Exception as error:
-                # Состояние лимита — украшение экрана: его сбой не должен
-                # прятать саму партнёрку и ссылку.
-                logger.warning(
-                    'Не удалось получить состояние бонуса за подключение для экрана партнёрки',
-                    user_id=db_user.id,
-                    error=error,
-                )
+        # Сбой статистики лимита не должен прятать саму партнёрку и ссылку:
+        # хелпер возвращает None и пишет предупреждение.
+        connection_bonus = await load_connection_bonus(db, db_user.id)
         text, keyboard = build_days_only_referral_screen(
             user=db_user,
             summary=summary,
             bot_referral_link=bot_referral_link,
             trial_available=is_trial_available_for_referral(db_user),
             connection_bonus=connection_bonus,
+            # База триала — из действующего тарифа: экран обещает другу его срок
+            # плюс реферальный бонус, и настройка здесь лишь запасной вариант.
+            trial_base_days=await resolve_trial_base_days(db, db_user),
         )
         # force_text: с ENABLE_LOGO_MODE экран уходит фото-сообщением, а CTA
         # «Начать триал» и следующий activate_trial редактируют текст сообщения.
@@ -486,11 +491,26 @@ async def show_referral_qr(
 
 
 async def show_detailed_referral_list(callback: types.CallbackQuery, db_user: User, db: AsyncSession, page: int = 1):
+    # Кнопка списка живёт в старом сообщении и после выключения программы:
+    # вход и листание должны вести себя как экран №2, а не отдавать ссылку.
+    if not settings.is_referral_program_enabled():
+        texts = get_texts(db_user.language)
+        await callback.answer(texts.t('REFERRAL_PROGRAM_DISABLED', 'Реферальная программа отключена'), show_alert=True)
+        return
+
     texts = get_texts(db_user.language)
 
+    page = max(1, int(page))
     referrals_data = await get_detailed_referral_list(db, db_user.id, limit=10, offset=(page - 1) * 10)
 
     if settings.is_referral_days_only_scheme():
+        # Устаревшая страница из старого сообщения: если рефералов стало меньше,
+        # пустая страница не должна выглядеть как «вы никого не пригласили».
+        if not referrals_data['referrals'] and referrals_data.get('total_count'):
+            last_page = max(1, int(referrals_data.get('total_pages') or 1))
+            if last_page != page:
+                page = last_page
+                referrals_data = await get_detailed_referral_list(db, db_user.id, limit=10, offset=(page - 1) * 10)
         await _show_days_only_referral_list(callback, db_user, db, referrals_data, page)
         return
 
@@ -608,57 +628,111 @@ async def show_detailed_referral_list(callback: types.CallbackQuery, db_user: Us
 
 
 async def _show_days_only_referral_list(callback, db_user, db, referrals_data, page: int) -> None:
-    """Список рефералов для схемы «только дни».
+    """Список рефералов для схемы «только дни» (№12, №12.1).
 
-    Денег здесь нет: оплата подтверждается маркером первой покупки, наградой
-    считаются дни. «Пополнений» и «Заработано с него» в этой схеме либо всегда
-    ноль, либо вводят в заблуждение.
+    Денег здесь нет: статус — фактическое действие реферала. Дни начислений
+    берутся из леджера, а не из целевой суммы пары. Ссылку не показываем тому,
+    кому бонусные дни некуда применить: старая кнопка списка не должна обходить
+    правило экрана партнёрки.
     """
+    share = None
+    if getattr(db_user, 'referral_code', None):
+        try:
+            await ensure_subscriptions_loaded(db, db_user)
+            if has_eligible_subscription(db_user):
+                bot_username = (await callback.bot.get_me()).username
+                link = settings.get_bot_referral_link(db_user.referral_code, bot_username)
+                share = share_button(link, trial_base_days=await resolve_trial_base_days(db, db_user))
+        except Exception as error:
+            # Список важнее ссылки: сбой загрузки подписки или данных бота не
+            # должен прятать уже начисленных рефералов.
+            logger.warning(
+                'Не удалось подготовить ссылку для списка рефералов',
+                user_id=getattr(db_user, 'id', None),
+                error=error,
+            )
+
+    header = f'{ICON_LIST} <b>Мои рефералы</b>'
+
     if not referrals_data['referrals']:
+        text = f'{header}\n\nВы пока никого не пригласили.\n\n{ICON_CHECK_GIFT} {invite_pitch()}'
+        rows = []
+        if share is not None:
+            rows.append([share])
+        rows.append([back_button('menu_referrals')])
         await edit_or_answer_photo(
             callback,
-            '<tg-emoji emoji-id="5258274739041883702">👥</tg-emoji> У вас пока нет рефералов',
-            types.InlineKeyboardMarkup(
-                inline_keyboard=[[types.InlineKeyboardButton(text='Назад', callback_data='menu_referrals')]]
-            ),
+            text,
+            types.InlineKeyboardMarkup(inline_keyboard=rows),
             force_text=True,
         )
         await callback.answer()
         return
 
-    text = '<tg-emoji emoji-id="5359415772844152891">👥</tg-emoji> <b>Мои рефералы</b>\n\n'
+    statuses = {
+        'purchase': (ICON_CHECK, 'Оплатил подписку'),
+        'connection': (ICON_CONNECT, 'Подключился'),
+        'trial': (ICON_TRIAL, 'Активировал пробный период'),
+        'registration': (ICON_PEOPLE, 'Зарегистрировался'),
+    }
+    blocks = []
     for item in referrals_data['referrals']:
-        if item.get('username'):
-            name = f'@{html_escape(str(item["username"]))}'
+        status_kind = item.get('status_kind')
+        if status_kind not in statuses:
+            # Совместимость с потребителями, которые ещё не отдают новый признак.
+            if item.get('has_first_purchase'):
+                status_kind = 'purchase'
+            elif item.get('has_connection'):
+                status_kind = 'connection'
+            elif item.get('is_trial_activated'):
+                status_kind = 'trial'
+            else:
+                status_kind = 'registration'
+        icon, title = statuses[status_kind]
+
+        days = item.get('connection_days', 0) if status_kind == 'connection' else item.get('days_earned', 0)
+        days = int(days or 0)
+        suffix = f' · +{days} {_days_word(days)}' if days > 0 else ''
+
+        username = str(item.get('username') or '').strip().lstrip('@')
+        if username:
+            # @username приоритетнее имени, как в макете и до редизайна.
+            name = f'@{html_escape(username)}'
         else:
-            name = html_escape(str(item.get('full_name') or ''))
-        if item.get('has_first_purchase'):
-            text += f'• {name} — <tg-emoji emoji-id="5116414868357907335">✅</tg-emoji>Оплатил'
-            if item.get('days_earned'):
-                text += f', +{int(item["days_earned"])} дн.'
-        else:
-            text += f'• {name} — <tg-emoji emoji-id="5123359615727174427">⏳</tg-emoji>Пробует'
-        text += '\n'
+            # display_name уже не содержит ID-fallback; пустое значение — нейтрально.
+            name = html_escape(str(item.get('display_name') or 'Пользователь'))
+        blocks.append(f'{icon} <b>{name}</b>\n    {title}{suffix}')
+
+    text = f'{header}\n\n' + '\n\n'.join(blocks)
 
     rows = []
-    navigation = []
-    if referrals_data['has_prev']:
+    total_pages = int(referrals_data.get('total_pages') or 1)
+    if total_pages > 1:
+        navigation = []
+        if referrals_data.get('has_prev'):
+            navigation.append(
+                types.InlineKeyboardButton(
+                    text='←',
+                    callback_data=f'referral_list_page_{page - 1}',
+                )
+            )
         navigation.append(
             types.InlineKeyboardButton(
-                text='←',
-                callback_data=f'referral_list_page_{page - 1}',
+                text=f'{page} / {total_pages}',
+                callback_data='noop',
             )
         )
-    if referrals_data['has_next']:
-        navigation.append(
-            types.InlineKeyboardButton(
-                text='→',
-                callback_data=f'referral_list_page_{page + 1}',
+        if referrals_data.get('has_next'):
+            navigation.append(
+                types.InlineKeyboardButton(
+                    text='→',
+                    callback_data=f'referral_list_page_{page + 1}',
+                )
             )
-        )
-    if navigation:
         rows.append(navigation)
-    rows.append([types.InlineKeyboardButton(text='Назад', callback_data='menu_referrals')])
+    if share is not None:
+        rows.append([share])
+    rows.append([back_button('menu_referrals')])
 
     await edit_or_answer_photo(callback, text, types.InlineKeyboardMarkup(inline_keyboard=rows), force_text=True)
     await callback.answer()

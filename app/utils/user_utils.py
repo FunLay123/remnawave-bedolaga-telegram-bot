@@ -9,7 +9,15 @@ from sqlalchemy.orm import selectinload
 
 from app.config import settings
 from app.database.crud.referral import not_referee_directed
-from app.database.models import ReferralEarning, Subscription, SubscriptionStatus, Transaction, TransactionType, User
+from app.database.models import (
+    ReferralConnectionEvent,
+    ReferralEarning,
+    Subscription,
+    SubscriptionStatus,
+    Transaction,
+    TransactionType,
+    User,
+)
 from app.utils.formatters import format_username_link
 from app.utils.timezone import local_day_start
 
@@ -278,12 +286,49 @@ async def get_user_referral_summary(db: AsyncSession, user_id: int) -> dict:
         }
 
 
+# Исходы события подключения, которые действительно подтверждают, что реферал
+# подключился. Остальные строки — не действие пользователя: not_new
+# (подключение до регистрации) и hwid_match (чужое устройство). expired
+# неоднозначен: без first_connected_at подключения не было, а с отметкой —
+# было, но вне бонусного окна; его проверяем отдельно. В подтверждённых
+# исходах дни могли не начислиться: пара уже оплачена покупкой, лимит исчерпан
+# или начислять было некуда.
+_CONFIRMED_CONNECTION_STATUSES = frozenset(
+    {
+        'rewarded',
+        'pair_covered',
+        'cap_reached',
+        'no_target',
+        'no_hwid',
+    }
+)
+
+
+def referral_display_name(referral: User) -> str:
+    """Имя для списка без технических fallback-идентификаторов.
+
+    ``User.full_name`` при отсутствии имени отдаёт ``ID{telegram_id}``,
+    ``User{id}`` или локальную часть email. Печатать их в Telegram нельзя:
+    это внутренние идентификаторы/адрес, а не имя. Поэтому берём только
+    настоящее имя или username, иначе нейтральное «Пользователь».
+    """
+    name = ' '.join(part.strip() for part in (referral.first_name, referral.last_name) if part and part.strip())
+    if name:
+        return name
+    username = (referral.username or '').strip()
+    if username:
+        return username
+    return 'Пользователь'
+
+
 async def get_detailed_referral_list(db: AsyncSession, user_id: int, limit: int = 20, offset: int = 0) -> dict:
     try:
         referrals_result = await db.execute(
             select(User)
             .where(User.referred_by_id == user_id)
-            .order_by(User.created_at.desc())
+            # created_at может совпасть у пачки регистраций: без второго ключа
+            # страницы 10/11 теряли и дублировали записи.
+            .order_by(User.created_at.desc(), User.id.desc())
             .offset(offset)
             .limit(limit)
         )
@@ -292,17 +337,27 @@ async def get_detailed_referral_list(db: AsyncSession, user_id: int, limit: int 
         total_count_result = await db.execute(select(func.count(User.id)).where(User.referred_by_id == user_id))
         total_count = total_count_result.scalar() or 0
 
-        # Маркер первой покупки — одним запросом на страницу, а не по запросу
-        # на каждого реферала. В схеме «только дни» это единственный источник
-        # правды об оплате: has_made_first_topup там не выставляется.
-        # Маркер ищется по самому рефералу (страница уже содержит только тех,
-        # кто сейчас привязан к user_id). Исторический referral_id в маркере
-        # не проверяем: после передачи реферала сводка считает оплату по
+        # Все признаки страницы собираются пакетно: число запросов не растёт с
+        # числом рефералов. Маркер первой покупки — единственный источник правды
+        # об оплате в схеме «только дни»: has_made_first_topup там не
+        # выставляется. Маркер ищется по самому рефералу (страница уже содержит
+        # только тех, кто сейчас привязан к user_id). Исторический referral_id в
+        # маркере не проверяем: после передачи реферала сводка считает оплату по
         # текущей привязке, и список обязан показывать то же самое.
-        from app.services.referral_reward_service import REASON_FIRST_PURCHASE_REGISTERED
+        from app.services.referral_reward_service import (
+            REASON_CONNECTION_BONUS,
+            REASON_FIRST_PURCHASE_REGISTERED,
+        )
 
         referral_ids = [referral.id for referral in referrals]
         referrals_with_first_purchase: set[int] = set()
+        earned_money: dict[int, int] = {}
+        earned_days: dict[int, int] = {}
+        connection_days: dict[int, int] = {}
+        topups_by_referral: dict[int, int] = {}
+        trial_activated: set[int] = set()
+        confirmed_connections: set[int] = set()
+
         if referral_ids:
             # DISTINCT не нужен: повторы схлопнет set, а группировка здесь не
             # выполняется — фильтр лишь проверяет наличие маркера у реферала.
@@ -314,32 +369,83 @@ async def get_detailed_referral_list(db: AsyncSession, user_id: int, limit: int 
             )
             referrals_with_first_purchase = set(markers_result.scalars().all())
 
-        detailed_referrals = []
-        for referral in referrals:
             earnings_result = await db.execute(
                 select(
+                    ReferralEarning.referral_id,
+                    ReferralEarning.reason,
                     func.coalesce(func.sum(ReferralEarning.amount_kopeks), 0),
                     func.coalesce(func.sum(ReferralEarning.days_granted), 0),
-                ).where(
-                    and_(
-                        ReferralEarning.user_id == user_id,
-                        ReferralEarning.referral_id == referral.id,
-                        not_referee_directed(),
-                    )
                 )
+                .where(
+                    ReferralEarning.user_id == user_id,
+                    ReferralEarning.referral_id.in_(referral_ids),
+                    not_referee_directed(),
+                )
+                .group_by(ReferralEarning.referral_id, ReferralEarning.reason)
             )
-            total_earned_from_referral, days_earned_from_referral = earnings_result.one()
+            for referral_id, reason, amount_kopeks, days_granted in earnings_result.all():
+                earned_money[referral_id] = earned_money.get(referral_id, 0) + int(amount_kopeks or 0)
+                earned_days[referral_id] = earned_days.get(referral_id, 0) + int(days_granted or 0)
+                if reason == REASON_CONNECTION_BONUS:
+                    # Только фактические дни за подключение, а не целевая сумма
+                    # пары: в авансе и при нулевой награде они различаются.
+                    connection_days[referral_id] = connection_days.get(referral_id, 0) + int(days_granted or 0)
 
             topups_result = await db.execute(
-                select(func.count(Transaction.id)).where(
-                    and_(
-                        Transaction.user_id == referral.id,
-                        Transaction.type == TransactionType.DEPOSIT.value,
-                        Transaction.is_completed.is_(True),
-                    )
+                select(Transaction.user_id, func.count(Transaction.id))
+                .where(
+                    Transaction.user_id.in_(referral_ids),
+                    Transaction.type == TransactionType.DEPOSIT.value,
+                    Transaction.is_completed.is_(True),
                 )
+                .group_by(Transaction.user_id)
             )
-            topups_count = topups_result.scalar() or 0
+            topups_by_referral = {user_id_: int(count or 0) for user_id_, count in topups_result.all()}
+
+            # Активированный триал — не черновик PENDING: незавершённая оплата
+            # не должна выглядеть как действие реферала. Истёкший триал остаётся
+            # активированным: он действительно был.
+            trials_result = await db.execute(
+                select(Subscription.user_id)
+                .where(
+                    Subscription.user_id.in_(referral_ids),
+                    Subscription.is_trial.is_(True),
+                    Subscription.status != SubscriptionStatus.PENDING.value,
+                )
+                .distinct()
+            )
+            trial_activated = set(trials_result.scalars().all())
+
+            events_result = await db.execute(
+                select(
+                    ReferralConnectionEvent.referee_id,
+                    ReferralConnectionEvent.status,
+                    ReferralConnectionEvent.first_connected_at,
+                ).where(ReferralConnectionEvent.referee_id.in_(referral_ids))
+            )
+            for referee_id, status, first_connected_at in events_result.all():
+                if status in _CONFIRMED_CONNECTION_STATUSES or (status == 'expired' and first_connected_at is not None):
+                    confirmed_connections.add(referee_id)
+
+        detailed_referrals = []
+        for referral in referrals:
+            days_from_referral = earned_days.get(referral.id, 0)
+            # Дни — только фактическая выплата из леджера. Событие подтверждает
+            # действие, но не сумму: в pair_covered награды за подключение нет,
+            # а после передачи реферала чужие дни приписывать нельзя.
+            days_for_connection = connection_days.get(referral.id, 0)
+            has_connection = referral.id in confirmed_connections or referral.id in connection_days
+            has_first_purchase = referral.id in referrals_with_first_purchase
+            is_trial_activated = referral.id in trial_activated
+
+            if has_first_purchase:
+                status_kind = 'purchase'
+            elif has_connection:
+                status_kind = 'connection'
+            elif is_trial_activated:
+                status_kind = 'trial'
+            else:
+                status_kind = 'registration'
 
             days_since_registration = (datetime.now(UTC) - referral.created_at).days
 
@@ -352,15 +458,20 @@ async def get_detailed_referral_list(db: AsyncSession, user_id: int, limit: int 
                     'id': referral.id,
                     'telegram_id': referral.telegram_id,
                     'full_name': referral.full_name,
+                    'display_name': referral_display_name(referral),
                     'username': referral.username,
                     'created_at': referral.created_at,
-                    'days_earned': int(days_earned_from_referral or 0),
+                    'days_earned': days_from_referral,
                     'last_activity': referral.last_activity,
                     'has_made_first_topup': referral.has_made_first_topup,
-                    'has_first_purchase': referral.id in referrals_with_first_purchase,
+                    'has_first_purchase': has_first_purchase,
+                    'has_connection': has_connection,
+                    'connection_days': days_for_connection,
+                    'is_trial_activated': is_trial_activated,
+                    'status_kind': status_kind,
                     'balance_kopeks': referral.balance_kopeks,
-                    'total_earned_kopeks': total_earned_from_referral,
-                    'topups_count': topups_count,
+                    'total_earned_kopeks': earned_money.get(referral.id, 0),
+                    'topups_count': topups_by_referral.get(referral.id, 0),
                     'days_since_registration': days_since_registration,
                     'days_since_activity': days_since_activity,
                     'status': 'active' if days_since_activity is not None and days_since_activity <= 30 else 'inactive',

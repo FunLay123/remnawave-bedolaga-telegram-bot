@@ -508,3 +508,233 @@ async def test_registration_of_email_only_pair_never_sends_bonus_email(monkeypat
     registered = mocks['registered'].await_args.kwargs
     assert registered['user'] is referrer
     assert registered['referral_name'] == 'Новичок'
+
+
+# ---------------------------------------------------------------------------
+# Уведомления №5–9: тексты собираются общими элементами referral_ui, числа и
+# условия берутся из настроек. Нулевая награда и недоступный триал не
+# обещаются, имена и ссылки экранируются, у строк бонусов 4 обычных пробела.
+# ---------------------------------------------------------------------------
+
+
+def _pin_notice_settings(monkeypatch, **overrides):
+    values = {
+        'REFERRAL_PROGRAM_ENABLED': True,
+        'REFERRAL_REWARD_SCHEME': 'days_only',
+        'REFERRAL_TRIAL_BONUS_DAYS': 3,
+        'TRIAL_DURATION_DAYS': 3,
+        'REFERRAL_FIRST_PURCHASE_BONUS_DAYS': 10,
+        'REFERRAL_FIRST_PURCHASE_REFEREE_DAYS': None,
+        'REFERRAL_FIRST_PURCHASE_REFERRER_DAYS': None,
+        'REFERRAL_FIRST_PURCHASE_MIN_PERIOD_DAYS': 30,
+        'REFERRAL_CONNECTION_BONUS_DAYS': 3,
+    }
+    values.update(overrides)
+    for name, value in values.items():
+        monkeypatch.setattr(referral_service.settings, name, value)
+
+
+def test_referrer_registration_notice_matches_mockup(monkeypatch):
+    from app.utils.referral_ui import (
+        BONUS_INDENT,
+        ICON_INVITE,
+        ICON_NEW,
+        build_referrer_registration_notice,
+    )
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referrer_registration_notice(
+        'Алексей <b>',
+        purchase_possible=True,
+        rewards_enabled=True,
+    )
+
+    assert text.startswith(f'{ICON_NEW} <b>Друг присоединился!</b>\n\n')
+    assert 'По вашей ссылке зарегистрировался Алексей &lt;b&gt;.' in text
+    assert f'{ICON_INVITE} <b>Ваши бонусы</b>' in text
+    # После подзаголовка нет пустой строки — только перенос на строку бонуса.
+    assert f'{ICON_INVITE} <b>Ваши бонусы</b>\n{BONUS_INDENT}' in text
+    assert f'{BONUS_INDENT}<b>+3 дня</b> за первое подключение друга' in text
+    assert f'{BONUS_INDENT}Оставшиеся дни — за его первую покупку от 30 дней' in text
+    assert 'Всего за этого друга вы можете получить до <b>10 дней</b> подписки.' in text
+
+
+def test_referrer_registration_notice_zero_rewards_promises_nothing(monkeypatch):
+    from app.utils.referral_ui import build_referrer_registration_notice
+
+    _pin_notice_settings(
+        monkeypatch,
+        REFERRAL_FIRST_PURCHASE_BONUS_DAYS=0,
+        REFERRAL_FIRST_PURCHASE_REFEREE_DAYS=None,
+        REFERRAL_FIRST_PURCHASE_REFERRER_DAYS=None,
+        REFERRAL_CONNECTION_BONUS_DAYS=0,
+    )
+    text = build_referrer_registration_notice('Алексей', purchase_possible=True, rewards_enabled=True)
+
+    assert 'Друг присоединился' in text
+    assert 'бонусы' not in text.lower()
+    assert 'до 0' not in text
+
+
+def test_referrer_registration_notice_already_paid_keeps_only_advance(monkeypatch):
+    from app.utils.referral_ui import build_referrer_registration_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referrer_registration_notice('Алексей', purchase_possible=False, rewards_enabled=True)
+
+    assert '<b>+3 дня</b> за первое подключение друга' in text
+    assert 'Оставшиеся дни' not in text
+    assert 'первую покупку' not in text
+    assert 'до <b>3 дней</b> подписки' in text
+
+
+def test_referrer_registration_notice_disabled_program_has_no_reward_block(monkeypatch):
+    from app.utils.referral_ui import build_referrer_registration_notice
+
+    _pin_notice_settings(monkeypatch, REFERRAL_PROGRAM_ENABLED=False)
+    text = build_referrer_registration_notice('Алексей', purchase_possible=True, rewards_enabled=False)
+
+    assert 'Друг присоединился' in text
+    assert 'бонусы' not in text.lower()
+    assert '10 дней' not in text
+
+
+def test_referee_welcome_notice_matches_mockup(monkeypatch):
+    from app.utils.referral_ui import (
+        BONUS_INDENT,
+        ICON_HEADER,
+        ICON_INVITE,
+        build_referee_welcome_notice,
+    )
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referee_welcome_notice(
+        'Алексей',
+        trial_base_days=3,
+        trial_available=True,
+        purchase_possible=True,
+        rewards_enabled=True,
+    )
+
+    assert text.startswith(f'{ICON_HEADER} <b>Добро пожаловать!</b>\n\n')
+    assert 'Вы присоединились по приглашению пользователя Алексей.' in text
+    assert f'{ICON_INVITE} <b>Ваши подарки</b>' in text
+    assert f'{ICON_INVITE} <b>Ваши подарки</b>\n{BONUS_INDENT}' in text
+    assert f'{BONUS_INDENT}<b>6 дней</b> пробного периода вместо 3' in text
+    assert f'{BONUS_INDENT}<b>+10 дней</b> за первую покупку от 30 дней' in text
+
+
+def test_referee_welcome_notice_skips_unavailable_trial_and_used_purchase(monkeypatch):
+    from app.utils.referral_ui import build_referee_welcome_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referee_welcome_notice(
+        'Алексей',
+        trial_base_days=3,
+        trial_available=False,
+        purchase_possible=False,
+        rewards_enabled=True,
+    )
+
+    assert 'пробного периода' not in text
+    assert 'первую покупку' not in text
+    assert 'подарки' not in text.lower()
+
+
+def test_referee_welcome_notice_zero_rewards_has_no_gift_block(monkeypatch):
+    from app.utils.referral_ui import build_referee_welcome_notice
+
+    _pin_notice_settings(
+        monkeypatch,
+        REFERRAL_TRIAL_BONUS_DAYS=0,
+        REFERRAL_FIRST_PURCHASE_BONUS_DAYS=0,
+        REFERRAL_FIRST_PURCHASE_REFEREE_DAYS=None,
+        REFERRAL_FIRST_PURCHASE_REFERRER_DAYS=None,
+    )
+    text = build_referee_welcome_notice(
+        'Алексей',
+        trial_base_days=3,
+        trial_available=True,
+        purchase_possible=True,
+        rewards_enabled=True,
+    )
+
+    assert 'подарки' not in text.lower()
+    assert '+0' not in text
+
+
+def test_connection_notice_offers_exact_remaining_days(monkeypatch):
+    from app.utils.referral_ui import ICON_INVITE, ICON_OWN, build_connection_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_connection_notice(3, remaining_days=7)
+
+    assert text.startswith(f'{ICON_INVITE} <b>Друг подключился!</b>')
+    assert 'Ваша подписка продлена на <b>3 дня</b>.' in text
+    assert f'{ICON_OWN} Получите ещё <b>7 дней</b>, когда друг впервые оплатит подписку от 30 дней.' in text
+
+
+def test_connection_notice_has_no_purchase_promise_without_remainder(monkeypatch):
+    from app.utils.referral_ui import build_connection_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_connection_notice(3, remaining_days=0)
+
+    assert 'Ваша подписка продлена на <b>3 дня</b>.' in text
+    assert 'Получите ещё' not in text
+    assert 'впервые оплатит' not in text
+
+
+def test_purchase_notice_with_advance_reports_actual_total(monkeypatch):
+    from app.utils.referral_ui import ICON_INVITE, ICON_OWN, build_referrer_purchase_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referrer_purchase_notice(7, advance_days=3)
+
+    assert text.startswith(f'{ICON_INVITE} <b>Друг купил подписку!</b>')
+    assert 'Ваша подписка продлена ещё на <b>7 дней</b>.' in text
+    assert f'{ICON_OWN} Всего за этого друга вы получили <b>10 дней</b> подписки.' in text
+
+
+def test_purchase_notice_total_uses_nominative_declension(monkeypatch):
+    """После «вы получили» — «4 дня», а не «4 дней»."""
+    from app.utils.referral_ui import build_referrer_purchase_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referrer_purchase_notice(2, advance_days=2)
+
+    assert 'Всего за этого друга вы получили <b>4 дня</b> подписки.' in text
+    assert '4 дней' not in text
+
+
+def test_purchase_notice_without_advance_thanks_referrer(monkeypatch):
+    from app.utils.referral_ui import build_referrer_purchase_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referrer_purchase_notice(10, advance_days=0)
+
+    assert 'Ваша подписка продлена на <b>10 дней</b>.' in text
+    assert 'ещё' not in text
+    assert 'Спасибо, что рекомендуете нас!' in text
+
+
+def test_referee_purchase_notice_matches_mockup(monkeypatch):
+    from app.utils.referral_ui import ICON_INVITE, build_referee_purchase_notice
+
+    _pin_notice_settings(monkeypatch)
+    text = build_referee_purchase_notice(10)
+
+    assert text.startswith(f'{ICON_INVITE} Вам начислено <b>10 бонусных дней</b>!')
+    assert 'Вы получили подарок за первую покупку по приглашению друга.' in text
+    assert 'Приглашайте своих друзей и получайте до <b>10 дней</b> подписки за каждого!' in text
+
+
+@pytest.mark.parametrize(
+    ('days', 'phrase'),
+    [(1, '1 бонусный день'), (2, '2 бонусных дня'), (5, '5 бонусных дней'), (11, '11 бонусных дней')],
+)
+def test_referee_purchase_notice_declension(monkeypatch, days, phrase):
+    from app.utils.referral_ui import build_referee_purchase_notice
+
+    _pin_notice_settings(monkeypatch)
+    assert f'Вам начислено <b>{phrase}</b>!' in build_referee_purchase_notice(days)

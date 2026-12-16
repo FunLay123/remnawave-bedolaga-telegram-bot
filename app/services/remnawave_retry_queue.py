@@ -48,9 +48,21 @@ class RemnaWaveRetryQueue:
         user_id: int,
         action: Literal['create', 'update'] = 'create',
     ) -> None:
-        # Deduplicate by subscription_id
+        # Deduplicate by subscription_id. ``create`` приоритетнее ``update``:
+        # синхронизация награды может успеть поставить update раньше, чем
+        # корзина — create для той же новой подписки. Без аккаунта в панели
+        # update возвращает None, поэтому отброшенный create оставил бы
+        # оплаченную подписку без доступа навсегда.
         for item in self._queue:
             if item.subscription_id == subscription_id:
+                if action == 'create' and item.action != 'create':
+                    item.action = 'create'
+                    logger.info(
+                        'RemnaWave retry upgraded to create',
+                        subscription_id=subscription_id,
+                        user_id=user_id,
+                        queue_size=len(self._queue),
+                    )
                 return
         self._queue.append(
             RetryItem(
