@@ -22,6 +22,7 @@ from app.services.referral_withdrawal_service import referral_withdrawal_service
 from app.states import ReferralWithdrawalStates
 from app.utils.photo_message import edit_or_answer_photo
 from app.utils.referral_ui import (
+    BONUS_INDENT,
     ICON_CHECK,
     ICON_CHECK_GIFT,
     ICON_CONNECT,
@@ -701,7 +702,7 @@ async def _show_days_only_referral_list(callback, db_user, db, referrals_data, p
         else:
             # display_name уже не содержит ID-fallback; пустое значение — нейтрально.
             name = html_escape(str(item.get('display_name') or 'Пользователь'))
-        blocks.append(f'{icon} <b>{name}</b>\n    {title}{suffix}')
+        blocks.append(f'{icon} <b>{name}</b>\n{BONUS_INDENT}{title}{suffix}')
 
     text = f'{header}\n\n' + '\n\n'.join(blocks)
 

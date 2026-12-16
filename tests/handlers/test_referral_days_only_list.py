@@ -153,17 +153,17 @@ async def test_list_renders_all_four_statuses_with_priority_and_actual_days(monk
     assert '<b>Мои рефералы</b>' in text
     assert 'Ваша статистика' not in text
 
-    # Первая строка — иконка и жирное имя, вторая — статус с отступом 4 пробела.
+    # Первая строка — иконка и жирное имя, вторая — статус с отступом 7 пробелов.
     assert f'<tg-emoji emoji-id="{CHECK_ICON_ID}">✅</tg-emoji>' in text
     assert '<b>Алексей</b>' in text
-    assert '\n    Оплатил подписку · +10 дней' in text
+    assert '\n       Оплатил подписку · +10 дней' in text
     assert f'<tg-emoji emoji-id="{CONNECT_ICON_ID}">' in text
-    assert '\n    Подключился · +3 дня' in text
-    assert '\n    Подключился\n' in text
+    assert '\n       Подключился · +3 дня' in text
+    assert '\n       Подключился\n' in text
     assert f'<tg-emoji emoji-id="{TRIAL_ICON_ID}">' in text
-    assert '\n    Активировал пробный период' in text
+    assert '\n       Активировал пробный период' in text
     assert f'<tg-emoji emoji-id="{PEOPLE_ICON_ID}">' in text
-    assert '\n    Зарегистрировался' in text
+    assert '\n       Зарегистрировался' in text
 
     # Приоритет: у Алексея оплата вытесняет подключение и триал, у Марии —
     # подключение вытесняет триал. Никаких двух статусов у одной записи.
@@ -192,7 +192,7 @@ async def test_list_pluralizes_actual_days_and_keeps_zero_days_silent(monkeypatc
 
     assert 'Оплатил подписку · +1 день' in text
     assert 'Подключился · +2 дня' in text
-    assert text.endswith('\n    Подключился')
+    assert text.endswith('\n       Подключился')
     assert 'Подключился · +0' not in text
 
 

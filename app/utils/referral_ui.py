@@ -34,8 +34,8 @@ logger = structlog.get_logger(__name__)
 # задан строкой (так же, как в TRIAL_EXPIRED), а не настройкой.
 SERVICE_NAME = 'Asteria'
 
-# Строки бонусных списков — отступ в 4 обычных пробела, без маркеров.
-BONUS_INDENT = '    '
+# Общий отступ для строк бонусов и статусов рефералов.
+BONUS_INDENT = ' ' * 7
 
 
 def _emoji(emoji_id: str, fallback: str) -> str:
@@ -52,6 +52,7 @@ ICON_STATS_ID = '5460980668378931880'
 ICON_PEOPLE_ID = '5116368680279606270'
 ICON_PAID_ID = '5298988357538328017'
 ICON_EARNED_ID = '5258165702707125574'
+ICON_LINK_ID = '5332588449335628124'
 ICON_SHARE_ID = '5334552404736104314'
 ICON_LIST_ID = '5258274739041883702'
 ICON_NEW_ID = '5296372434692234934'
@@ -72,6 +73,7 @@ ICON_STATS = _emoji(ICON_STATS_ID, '📊')
 ICON_PEOPLE = _emoji(ICON_PEOPLE_ID, '👥')
 ICON_PAID = _emoji(ICON_PAID_ID, '💳')
 ICON_EARNED = _emoji(ICON_EARNED_ID, '🎁')
+ICON_LINK = _emoji(ICON_LINK_ID, '🔗')
 ICON_LIST = _emoji(ICON_LIST_ID, '👥')
 ICON_NEW = _emoji(ICON_NEW_ID, '❤️')
 ICON_HEADER = _emoji(ICON_HEADER_ID, '🎉')
@@ -536,7 +538,7 @@ def _connection_progress_block(connection_bonus: ConnectionBonusStatus | None) -
 def _link_block(bot_referral_link: str) -> str:
     if not bot_referral_link:
         return ''
-    return f'🔗 <b>Ваша ссылка</b>\n<blockquote><code>{html.escape(bot_referral_link)}</code></blockquote>'
+    return f'{ICON_LINK} <b>Ваша ссылка</b>\n<blockquote><code>{html.escape(bot_referral_link)}</code></blockquote>'
 
 
 def _activation_cta(trial_available: bool) -> str:

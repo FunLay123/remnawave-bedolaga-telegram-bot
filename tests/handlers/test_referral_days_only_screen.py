@@ -109,12 +109,12 @@ EXPECTED_FULL_SCREEN = (
     'Приглашайте друзей и получайте до <b>10 дней</b> подписки за каждого!\n'
     '\n'
     f'{OWN} <b>Ваши бонусы</b>\n'
-    '    <b>+3 дня</b> за первое подключение друга\n'
-    '    Оставшиеся дни — за его первую покупку от 30 дней\n'
+    '       <b>+3 дня</b> за первое подключение друга\n'
+    '       Оставшиеся дни — за его первую покупку от 30 дней\n'
     '\n'
     f'{FRIEND} <b>Бонусы друга</b>\n'
-    '    <b>6 дней</b> пробного периода вместо 3\n'
-    '    <b>+10 дней</b> за первую покупку от 30 дней\n'
+    '       <b>6 дней</b> пробного периода вместо 3\n'
+    '       <b>+10 дней</b> за первую покупку от 30 дней\n'
     '\n'
     f'{STATS} <b>Ваша статистика</b>\n'
     f'{PEOPLE} Приглашено друзей: <b>3</b>\n'
@@ -123,7 +123,7 @@ EXPECTED_FULL_SCREEN = (
     '\n'
     'Бонусы за подключения за последние 14 дней: <b>6</b> из <b>15</b> дней\n'
     '\n'
-    '🔗 <b>Ваша ссылка</b>\n'
+    '<tg-emoji emoji-id="5332588449335628124">🔗</tg-emoji> <b>Ваша ссылка</b>\n'
     f'<blockquote><code>{LINK}</code></blockquote>'
 )
 
@@ -134,24 +134,23 @@ def test_screen_matches_approved_mockup():
     assert text == EXPECTED_FULL_SCREEN
 
 
-def test_bonus_lines_use_four_spaces_and_have_no_markers():
+def test_bonus_lines_use_seven_spaces_and_have_no_markers():
     text, _keyboard = _screen(connection_bonus=_connection_bonus())
 
     for line in text.split('\n'):
         stripped = line.strip()
-        if stripped.startswith(('+', 'Оставшиеся', '6 дней')):
-            assert line.startswith('    '), line
-            assert not line.startswith('    -'), line
+        if stripped.startswith(('<b>+', 'Оставшиеся', '<b>6 дней')):
+            assert line == ' ' * 7 + stripped, line
             assert '•' not in line, line
 
 
 def test_no_blank_line_after_subheadings_and_one_between_blocks():
     text, _keyboard = _screen(connection_bonus=_connection_bonus())
 
-    assert '<b>Ваши бонусы</b>\n    <b>+3 дня</b>' in text
-    assert '<b>Бонусы друга</b>\n    <b>6 дней</b>' in text
+    assert '<b>Ваши бонусы</b>\n       <b>+3 дня</b>' in text
+    assert '<b>Бонусы друга</b>\n       <b>6 дней</b>' in text
     assert '<b>Ваша статистика</b>\n' + PEOPLE in text
-    assert '🔗 <b>Ваша ссылка</b>\n<blockquote>' in text
+    assert '<tg-emoji emoji-id="5332588449335628124">🔗</tg-emoji> <b>Ваша ссылка</b>\n<blockquote>' in text
     assert '\n\n\n' not in text
 
 
@@ -225,7 +224,7 @@ def test_share_text_uses_trial_base_from_active_tariff():
     """База триала из тарифа меняет и экран, и текст приглашения."""
     text, keyboard = _screen(connection_bonus=_connection_bonus(), trial_base_days=7)
 
-    assert '    <b>10 дней</b> пробного периода вместо 7' in text
+    assert '       <b>10 дней</b> пробного периода вместо 7' in text
     query = parse_qs(urlparse(keyboard.inline_keyboard[0][0].url).query)
     assert '🎁 10 дней бесплатно' in query['text'][0]
 
@@ -295,7 +294,7 @@ def test_friend_trial_survives_inviter_used_trial():
 
     text, keyboard = _screen(user=user, trial_available=False, connection_bonus=_connection_bonus())
 
-    assert '    <b>6 дней</b> пробного периода вместо 3' in text
+    assert '       <b>6 дней</b> пробного периода вместо 3' in text
     query = parse_qs(urlparse(keyboard.inline_keyboard[0][0].url).query)
     assert '🎁 6 дней бесплатно' in query['text'][0]
 
@@ -419,7 +418,7 @@ def test_missing_limit_stats_do_not_change_conditions():
     with_stats, _ = _screen(connection_bonus=_connection_bonus())
     without_stats, _ = _screen(connection_bonus=None)
 
-    own_block = f'{OWN} <b>Ваши бонусы</b>\n    <b>+3 дня</b> за первое подключение друга'
+    own_block = f'{OWN} <b>Ваши бонусы</b>\n       <b>+3 дня</b> за первое подключение друга'
     assert own_block in with_stats
     assert own_block in without_stats
     assert without_stats == with_stats.replace(
@@ -435,7 +434,7 @@ def test_connection_bonus_line_hidden_when_bonus_disabled(monkeypatch):
 
     assert 'Бонусы за подключения' not in text
     assert 'за первое подключение друга' not in text
-    assert '    <b>+10 дней</b> за его первую покупку от 30 дней' in text
+    assert '       <b>+10 дней</b> за его первую покупку от 30 дней' in text
 
 
 def test_advance_is_capped_by_smaller_pair_target(monkeypatch):
@@ -444,7 +443,7 @@ def test_advance_is_capped_by_smaller_pair_target(monkeypatch):
     text, _keyboard = _screen(connection_bonus=_connection_bonus())
 
     assert 'до <b>2 дней</b> подписки' in text
-    assert '    <b>+2 дня</b> за первое подключение друга' in text
+    assert '       <b>+2 дня</b> за первое подключение друга' in text
     assert 'Оставшиеся дни' not in text
 
 
@@ -455,7 +454,7 @@ def test_pair_target_zero_keeps_connection_reward(monkeypatch):
 
     assert 'Приглашайте друзей и получайте бонусы за каждого!' in text
     assert 'подписки за каждого' not in text
-    assert '    <b>+3 дня</b> за первое подключение друга' in text
+    assert '       <b>+3 дня</b> за первое подключение друга' in text
     assert 'Оставшиеся дни' not in text
 
 
@@ -468,7 +467,7 @@ def test_trial_bonus_changes_friend_line(monkeypatch, trial_bonus):
     if trial_bonus == 0:
         assert 'пробного периода' not in text
     else:
-        assert '    <b>8 дней</b> пробного периода вместо 3' in text
+        assert '       <b>8 дней</b> пробного периода вместо 3' in text
 
 
 def test_zero_bonuses_are_not_promised(monkeypatch):
@@ -538,12 +537,12 @@ NO_SUBSCRIPTION_TEXT = (
     'Приглашайте друзей и получайте до <b>10 дней</b> подписки за каждого!\n'
     '\n'
     f'{OWN} <b>Ваши бонусы</b>\n'
-    '    <b>+3 дня</b> за первое подключение друга\n'
-    '    Оставшиеся дни — за его первую покупку от 30 дней\n'
+    '       <b>+3 дня</b> за первое подключение друга\n'
+    '       Оставшиеся дни — за его первую покупку от 30 дней\n'
     '\n'
     f'{FRIEND} <b>Бонусы друга</b>\n'
-    '    <b>6 дней</b> пробного периода вместо 3\n'
-    '    <b>+10 дней</b> за первую покупку от 30 дней\n'
+    '       <b>6 дней</b> пробного периода вместо 3\n'
+    '       <b>+10 дней</b> за первую покупку от 30 дней\n'
     '\n'
 )
 
@@ -696,7 +695,7 @@ async def test_show_referral_info_renders_days_only_screen_as_text(monkeypatch):
 
     assert captured['force_text'] is True
     # База триала из действующего тарифа доходит до экрана.
-    assert '    <b>10 дней</b> пробного периода вместо 7' in captured['text']
+    assert '       <b>10 дней</b> пробного периода вместо 7' in captured['text']
     callback.answer.assert_awaited_once()
 
 
