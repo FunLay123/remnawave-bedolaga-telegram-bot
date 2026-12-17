@@ -14,6 +14,10 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from app.config import get_traffic_prices, settings
 from app.database.models import Subscription, User
 from app.utils.incy_crypt1 import wrap_incy_deep_link
+from app.utils.miniapp_buttons import (
+    MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
+    SUBSCRIPTION_EXTEND_CALLBACK,
+)
 from app.utils.pricing_utils import (
     apply_percentage_discount,
 )
@@ -25,6 +29,139 @@ from app.utils.promo_offer import (
 logger = structlog.get_logger(__name__)
 
 TRAFFIC_PRICES = get_traffic_prices()
+
+EXTEND_ORIGIN_MAIN_TOKEN = 'm'
+_EXTEND_ENTRY_CALLBACKS = (SUBSCRIPTION_EXTEND_CALLBACK, MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK)
+
+
+def normalize_extend_entry_callback(value: str | None) -> str:
+    """Свести значение origin (entry-callback или короткий токен) к entry-callback."""
+    if value in (MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK, EXTEND_ORIGIN_MAIN_TOKEN):
+        return MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK
+    return SUBSCRIPTION_EXTEND_CALLBACK
+
+
+def resolve_extend_entry_callback(callback_data: str | None) -> str:
+    """Какой из двух entry-callback'ов продления нажали."""
+    if callback_data == MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK:
+        return MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK
+    return SUBSCRIPTION_EXTEND_CALLBACK
+
+
+def extend_back_callback(entry_callback: str | None) -> str:
+    """Куда ведёт «Назад» на экранах продления для нажатой кнопки."""
+    if normalize_extend_entry_callback(entry_callback) == MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK:
+        return 'back_to_menu'
+    return 'menu_subscription'
+
+
+def append_extend_origin(callback_data: str, entry_callback: str | None) -> str:
+    """Дописать origin к callback продления (для обычного входа формат не меняется)."""
+    if normalize_extend_entry_callback(entry_callback) == MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK:
+        return f'{callback_data}:{EXTEND_ORIGIN_MAIN_TOKEN}'
+    return callback_data
+
+
+def resolve_extend_origin_from_callback(callback_data: str | None) -> str:
+    """Origin продления, закодированный в самом callback (не в общем FSM)."""
+    data = callback_data or ''
+    if data in _EXTEND_ENTRY_CALLBACKS:
+        return data
+    parts = data.split(':')
+    if data.startswith('tariff_extend:'):
+        if len(parts) >= 4 and parts[-1] in (EXTEND_ORIGIN_MAIN_TOKEN, MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK):
+            return MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK
+        return SUBSCRIPTION_EXTEND_CALLBACK
+    if data.startswith('extend_period_'):
+        if len(parts) >= 2:
+            return normalize_extend_entry_callback(parts[-1])
+        return SUBSCRIPTION_EXTEND_CALLBACK
+    return SUBSCRIPTION_EXTEND_CALLBACK
+
+
+def extend_back_callback_from_data(source: object) -> str | None:
+    """Origin-aware возврат из draft/cart/FSM, если в данных есть классическое продление."""
+    if not isinstance(source, dict):
+        return None
+    if source.get('extend_entry_callback') is None and source.get('cart_mode') != 'extend':
+        return None
+    return extend_back_callback(normalize_extend_entry_callback(source.get('extend_entry_callback')))
+
+
+def preserve_extend_origin(target: dict, source: object) -> None:
+    """Перенести метаданные origin продления в пересчитанные данные черновика."""
+    if not isinstance(source, dict) or not isinstance(target, dict):
+        return
+    if source.get('extend_entry_callback') is None and source.get('cart_mode') != 'extend':
+        return
+    if target.get('extend_entry_callback') is None:
+        target['extend_entry_callback'] = normalize_extend_entry_callback(source.get('extend_entry_callback'))
+    if not target.get('cart_mode') and source.get('cart_mode'):
+        target['cart_mode'] = source.get('cart_mode')
+
+
+SUBSCRIPTION_CANCEL_CALLBACKS = (
+    'subscription_cancel',
+    'subscription_cancel:menu_subscription',
+    'subscription_cancel:back_to_menu',
+)
+
+_SUBSCRIPTION_CHECKOUT_CONTEXT_KEYS = (
+    'period_days',
+    'countries',
+    'devices',
+    'device_limit',
+    'total_price',
+    'final_traffic_gb',
+    'traffic_gb',
+    'cart_mode',
+    'saved_cart',
+    'checkout_id',
+    'checkout_binding',
+    'missing_amount',
+    'subscription_id',
+)
+
+
+def has_subscription_checkout_context(source: object) -> bool:
+    """Явно ли данные описывают текущую операцию оформления/продления."""
+    if not isinstance(source, dict) or not source:
+        return False
+    return any(source.get(key) is not None for key in _SUBSCRIPTION_CHECKOUT_CONTEXT_KEYS)
+
+
+def subscription_cancel_callback(back_callback: str | None) -> str:
+    """Callback отмены подтверждения с сохранением origin-возврата."""
+    if back_callback in ('menu_subscription', 'back_to_menu'):
+        return f'subscription_cancel:{back_callback}'
+    return 'subscription_cancel'
+
+
+def parse_subscription_cancel_back_callback(callback_data: str | None) -> str | None:
+    data = callback_data or ''
+    prefix = 'subscription_cancel:'
+    if data.startswith(prefix):
+        target = data[len(prefix) :]
+        if target in ('menu_subscription', 'back_to_menu'):
+            return target
+    return None
+
+
+def resolve_subscription_cancel_back_callback(
+    callback_data: str | None,
+    *sources: object,
+) -> str | None:
+    """Выбрать возврат отмены с приоритетом текущей операции над старой корзиной."""
+    from_callback = parse_subscription_cancel_back_callback(callback_data)
+    if from_callback is not None:
+        return from_callback
+    for source in sources:
+        origin_back = extend_back_callback_from_data(source)
+        if origin_back is not None:
+            return origin_back
+        if has_subscription_checkout_context(source):
+            return None
+    return None
 
 
 async def resolve_subscription_from_context(

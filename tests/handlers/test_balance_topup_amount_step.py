@@ -96,6 +96,8 @@ async def test_balance_topup_renders_amount_screen(monkeypatch, state):
         'topup_sum|30000',
         'topup_sum|50000',
     } <= set(callbacks)
+    assert 'menu_subscription' in callbacks
+    assert 'back_to_menu' not in callbacks
     assert await state.get_state() == BalanceStates.waiting_for_amount.state
     assert await state.get_data() == {'awaiting_topup_amount': True, 'payment_method': None}
     callback.answer.assert_awaited_once()
@@ -277,13 +279,27 @@ def _support_only_keyboard() -> InlineKeyboardMarkup:
 
 
 @pytest.mark.asyncio
+async def test_restricted_topup_back_returns_to_subscription(state):
+    user = _user()
+    user.restriction_topup = True
+    callback = _callback('balance_topup')
+
+    await balance_main.show_topup_amount_select(callback, user, AsyncMock(), state)
+
+    callbacks = _callbacks(callback.message.edit_text.await_args.kwargs['reply_markup'])
+    assert 'menu_subscription' in callbacks
+    assert 'back_to_menu' not in callbacks
+
+
+@pytest.mark.asyncio
 async def test_support_only_deployment_shows_support_screen(monkeypatch, state):
     """Только поддержка: balance_topup не должен вести в тупик экрана суммы."""
     monkeypatch.setattr(settings, 'SUPPORT_TOPUP_ENABLED', True)
+    get_methods_keyboard = MagicMock(return_value=_support_only_keyboard())
     monkeypatch.setattr(
         balance_main,
         'get_payment_methods_keyboard',
-        MagicMock(return_value=_support_only_keyboard()),
+        get_methods_keyboard,
     )
     await state.set_state(BalanceStates.waiting_for_amount)
     await state.update_data(awaiting_topup_amount=True)
@@ -298,6 +314,7 @@ async def test_support_only_deployment_shows_support_screen(monkeypatch, state):
     callbacks = _callbacks(callback.message.edit_text.await_args.kwargs['reply_markup'])
     assert 'topup_support' in callbacks
     assert not [value for value in callbacks if value.startswith('topup_sum|')]
+    get_methods_keyboard.assert_any_call(0, 'ru', back_callback='menu_subscription')
     assert await state.get_state() is None
     assert await state.get_data() == {}
     callback.answer.assert_awaited_once()
@@ -306,15 +323,12 @@ async def test_support_only_deployment_shows_support_screen(monkeypatch, state):
 @pytest.mark.asyncio
 async def test_no_methods_and_support_disabled_shows_unavailable_screen(monkeypatch, state):
     monkeypatch.setattr(settings, 'SUPPORT_TOPUP_ENABLED', False)
-    monkeypatch.setattr(
-        balance_main,
-        'get_payment_methods_keyboard',
-        MagicMock(
-            return_value=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text='Назад', callback_data='back_to_menu')]]
-            )
-        ),
+    get_methods_keyboard = MagicMock(
+        return_value=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text='Назад', callback_data='back_to_menu')]]
+        )
     )
+    monkeypatch.setattr(balance_main, 'get_payment_methods_keyboard', get_methods_keyboard)
     await state.set_state(BalanceStates.waiting_for_amount)
     await state.update_data(awaiting_topup_amount=True)
     callback = _callback('balance_topup')
@@ -326,6 +340,26 @@ async def test_no_methods_and_support_disabled_shows_unavailable_screen(monkeypa
     assert 'Пополнение от' not in text
     callbacks = _callbacks(callback.message.edit_text.await_args.kwargs['reply_markup'])
     assert 'topup_support' not in callbacks
+    get_methods_keyboard.assert_any_call(0, 'ru', back_callback='menu_subscription')
     assert await state.get_state() is None
     assert await state.get_data() == {}
     callback.answer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_menu_subscription_clears_pending_topup_amount_state(monkeypatch):
+    from app.config import Settings
+    from app.handlers.subscription import my_subscriptions as my_subscriptions_module, purchase as purchase_module
+
+    monkeypatch.setattr(Settings, 'is_multi_tariff_enabled', lambda self: True)
+    show_my_subscriptions = AsyncMock()
+    monkeypatch.setattr(my_subscriptions_module, 'show_my_subscriptions', show_my_subscriptions)
+    state = SimpleNamespace(clear=AsyncMock())
+    callback = MagicMock()
+    db_user = SimpleNamespace(language='ru')
+    db = AsyncMock()
+
+    await purchase_module.show_subscription_info(callback, db_user, db, state)
+
+    state.clear.assert_awaited_once()
+    show_my_subscriptions.assert_awaited_once_with(callback, db_user, db)

@@ -261,6 +261,25 @@ async def test_expired_renewal_route_renders_the_owned_subscription(cart_service
 
 
 @pytest.mark.asyncio
+async def test_expired_renewal_route_keeps_saved_extend_origin(cart_service):
+    subscription = SimpleNamespace(id=SUB_ID, user_id=USER_ID, is_trial=False, tariff_id=None)
+    stale_checkout.get_subscription_by_id_for_user = AsyncMock(return_value=subscription)
+    await invoice.remember_checkout_route(
+        USER_ID,
+        _cart(extend_entry_callback='main_menu_subscription_extend'),
+        TOKEN,
+    )
+    callback = _callback(f'topup_yookassa|{TOKEN}')
+
+    await _run_middleware(cart_service, callback, AsyncMock(), user=_user(subscription=subscription))
+
+    stale_checkout.handle_extend_subscription.assert_awaited_once()
+    args = stale_checkout.handle_extend_subscription.await_args
+    assert args.kwargs['target_subscription'] is subscription
+    assert args.kwargs['entry_callback'] == 'main_menu_subscription_extend'
+
+
+@pytest.mark.asyncio
 async def test_renewal_route_never_guesses_another_subscription(cart_service):
     foreign = SimpleNamespace(id=SUB_ID, user_id=USER_ID + 1, is_trial=False, tariff_id=None)
     stale_checkout.get_subscription_by_id_for_user = AsyncMock(return_value=foreign)

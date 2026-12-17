@@ -9,6 +9,12 @@ from app.localization.texts import get_texts
 from app.services.subscription_checkout_service import save_subscription_checkout_draft
 from app.states import SubscriptionStates
 
+from .common import (
+    extend_back_callback_from_data,
+    preserve_extend_origin,
+    subscription_cancel_callback,
+)
+
 
 logger = structlog.get_logger(__name__)
 
@@ -39,12 +45,17 @@ async def present_subscription_summary(
         await callback.answer('Ошибка расчета цены. Обратитесь в поддержку.', show_alert=True)
         return False
 
+    preserve_extend_origin(prepared_data, data)
+    cancel_back_callback = extend_back_callback_from_data(prepared_data) or extend_back_callback_from_data(data)
     await state.set_data(prepared_data)
     await save_subscription_checkout_draft(db_user.id, prepared_data)
 
     await callback.message.edit_text(
         summary_text,
-        reply_markup=get_subscription_confirm_keyboard(db_user.language),
+        reply_markup=get_subscription_confirm_keyboard(
+            db_user.language,
+            cancel_callback=subscription_cancel_callback(cancel_back_callback),
+        ),
         parse_mode='HTML',
     )
 

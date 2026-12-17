@@ -28,11 +28,16 @@ from app.keyboards.inline import (
 from app.localization.texts import get_texts
 from app.services.subscription_checkout_service import (
     clear_subscription_checkout_draft,
+    get_subscription_checkout_draft,
 )
 from app.services.user_cart_service import user_cart_service
 from app.states import SubscriptionStates
 from app.utils.formatters import format_datetime
 
+from .common import (
+    SUBSCRIPTION_CANCEL_CALLBACKS,
+    resolve_subscription_cancel_back_callback,
+)
 from .countries import (
     _build_countries_selection_text,
     _get_available_countries,
@@ -783,7 +788,24 @@ async def handle_subscription_config_back(
 
 
 async def handle_subscription_cancel(callback: types.CallbackQuery, state: FSMContext, db_user: User, db: AsyncSession):
-    get_texts(db_user.language)
+    callback_data = getattr(callback, 'data', None)
+    if (
+        isinstance(callback_data, str)
+        and callback_data.startswith('subscription_cancel')
+        and callback_data not in SUBSCRIPTION_CANCEL_CALLBACKS
+    ):
+        return
+
+    state_data = None
+    try:
+        state_data = await state.get_data()
+    except Exception:
+        state_data = None
+    draft_data = None
+    try:
+        draft_data = await get_subscription_checkout_draft(db_user.id)
+    except Exception:
+        draft_data = None
 
     await state.clear()
     await clear_subscription_checkout_draft(db_user.id)
@@ -791,6 +813,12 @@ async def handle_subscription_cancel(callback: types.CallbackQuery, state: FSMCo
     # Multi-tariff safe: delete only the cart for the current subscription
     # to avoid nuking carts belonging to other subscriptions.
     cart_data = await user_cart_service.get_user_cart(db_user.id)
+    cancel_back_callback = resolve_subscription_cancel_back_callback(
+        callback_data,
+        state_data,
+        draft_data,
+        cart_data,
+    )
     cart_sub_id = None
     if cart_data:
         try:
@@ -814,9 +842,14 @@ async def handle_subscription_cancel(callback: types.CallbackQuery, state: FSMCo
         # No subscription_id in cart -- safe to delete the global cart
         await user_cart_service.delete_user_cart(db_user.id)
 
-    from app.handlers.menu import show_main_menu
+    if cancel_back_callback == 'menu_subscription':
+        from .purchase import show_subscription_info
 
-    await show_main_menu(callback, db_user, db)
+        await show_subscription_info(callback, db_user, db, state)
+    else:
+        from app.handlers.menu import show_main_menu
+
+        await show_main_menu(callback, db_user, db)
 
     await callback.answer('❌ Покупка отменена')
 

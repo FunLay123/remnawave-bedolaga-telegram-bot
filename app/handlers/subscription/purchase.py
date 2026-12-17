@@ -72,6 +72,10 @@ from app.services.trial_activation_service import (
 from app.services.user_cart_service import user_cart_service
 from app.utils.decorators import error_handler
 from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
+from app.utils.miniapp_buttons import (
+    MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
+    SUBSCRIPTION_EXTEND_CALLBACK,
+)
 from app.utils.photo_message import edit_or_answer_photo
 
 
@@ -209,7 +213,17 @@ from .autopay import (
     show_autopay_period,
     toggle_autopay,
 )
-from .common import _get_promo_offer_discount_percent, update_traffic_prices
+from .common import (
+    SUBSCRIPTION_CANCEL_CALLBACKS,
+    _get_promo_offer_discount_percent,
+    extend_back_callback,
+    extend_back_callback_from_data,
+    normalize_extend_entry_callback,
+    preserve_extend_origin,
+    resolve_extend_entry_callback,
+    subscription_cancel_callback,
+    update_traffic_prices,
+)
 from .countries import (
     _build_countries_selection_text,
     _get_available_countries,
@@ -271,7 +285,15 @@ def is_trial_offered(db_user: User) -> bool:
 _SHOW_CONNECTED_DEVICES = False
 
 
-async def show_subscription_info(callback: types.CallbackQuery, db_user: User, db: AsyncSession):
+async def show_subscription_info(
+    callback: types.CallbackQuery,
+    db_user: User,
+    db: AsyncSession,
+    state: FSMContext | None = None,
+):
+    if state is not None:
+        await state.clear()
+
     # Multi-tariff: redirect to "My subscriptions" list
     if settings.is_multi_tariff_enabled():
         from app.handlers.subscription.my_subscriptions import show_my_subscriptions
@@ -1693,6 +1715,12 @@ async def save_cart_and_redirect_to_topup(
 ):
     texts = get_texts(db_user.language)
     data = await state.get_data()
+    extend_origin_present = bool(data.get('cart_mode') == 'extend' or data.get('extend_entry_callback'))
+    origin_back_callback = (
+        extend_back_callback(normalize_extend_entry_callback(data.get('extend_entry_callback')))
+        if extend_origin_present
+        else 'back_to_menu'
+    )
 
     if not settings.is_subscription_auto_checkout_enabled():
         # Ordinary deposit UI: no cart, no checkout marker, no promise that the
@@ -1705,7 +1733,11 @@ async def save_cart_and_redirect_to_topup(
             f'У вас: {texts.format_price(db_user.balance_kopeks, round_kopeks=False)}\n\n'
             f'Пополните баланс и вернитесь к оформлению подписки.\n\n'
             f'Выберите способ пополнения:',
-            reply_markup=get_payment_methods_keyboard(missing_amount, db_user.language),
+            reply_markup=get_payment_methods_keyboard(
+                missing_amount,
+                db_user.language,
+                back_callback=origin_back_callback,
+            ),
             parse_mode='HTML',
         )
         return
@@ -1723,7 +1755,7 @@ async def save_cart_and_redirect_to_topup(
     if not token:
         await callback.message.edit_text(
             '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
-            reply_markup=get_back_keyboard(db_user.language),
+            reply_markup=get_back_keyboard(db_user.language, callback_data=origin_back_callback),
             parse_mode='HTML',
         )
         return
@@ -1743,6 +1775,7 @@ async def save_cart_and_redirect_to_topup(
             get_payment_methods_keyboard_with_cart(
                 db_user.language,
                 missing_amount,
+                back_callback=origin_back_callback,
             ),
             token,
         ),
@@ -1781,10 +1814,16 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
         'missing_amount',
         'return_to_cart',
         'user_id',
+        'extend_entry_callback',
     }
     preserved_metadata = {key: cart_data[key] for key in preserved_metadata_keys if key in cart_data}
 
     prepared_cart_data = dict(cart_data)
+    classic_extend_back_callback: str | None = None
+    if cart_mode == 'extend':
+        extend_entry_callback = normalize_extend_entry_callback(prepared_cart_data.get('extend_entry_callback'))
+        prepared_cart_data['extend_entry_callback'] = extend_entry_callback
+        classic_extend_back_callback = extend_back_callback(extend_entry_callback)
 
     if 'period_days' not in prepared_cart_data:
         await callback.answer('❌ Корзина повреждена. Оформите подписку заново.', show_alert=True)
@@ -1858,6 +1897,7 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
             get_insufficient_balance_keyboard_with_cart(
                 db_user.language,
                 missing_amount,
+                back_callback=classic_extend_back_callback,
             ),
             cart_data.get('checkout_id'),
         )
@@ -1937,7 +1977,10 @@ async def return_to_saved_cart(callback: types.CallbackQuery, state: FSMContext,
     await state.set_data(prepared_cart_data)
     await state.set_state(SubscriptionStates.confirming_purchase)
 
-    confirm_keyboard = get_subscription_confirm_keyboard_with_cart(db_user.language)
+    confirm_keyboard = get_subscription_confirm_keyboard_with_cart(
+        db_user.language,
+        back_callback=classic_extend_back_callback or 'subscription_config_back',
+    )
 
     if _message_needs_update(callback.message, summary_text, confirm_keyboard):
         await callback.message.edit_text(summary_text, reply_markup=confirm_keyboard, parse_mode='HTML')
@@ -1952,6 +1995,7 @@ async def handle_extend_subscription(
     state: FSMContext = None,
     *,
     target_subscription: Subscription | None = None,
+    entry_callback: str | None = None,
 ):
     # Проверяем, доступно ли сообщение для редактирования
     if isinstance(callback.message, InaccessibleMessage):
@@ -1959,6 +2003,28 @@ async def handle_extend_subscription(
         return
 
     texts = get_texts(db_user.language)
+    if entry_callback is not None:
+        entry_callback = normalize_extend_entry_callback(entry_callback)
+    else:
+        entry_callback = resolve_extend_entry_callback(getattr(callback, 'data', None))
+    back_callback = extend_back_callback(entry_callback)
+
+    def _no_paid_tariff_keyboard() -> types.InlineKeyboardMarkup:
+        rows = [
+            [types.InlineKeyboardButton(text=texts.MENU_BUY_SUBSCRIPTION, callback_data='menu_buy')],
+        ]
+        if entry_callback == MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK:
+            rows.append([types.InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)])
+        else:
+            rows.append(
+                [
+                    types.InlineKeyboardButton(
+                        text=texts.t('WEBHOOK_CLOSE_BUTTON', '✖️ Закрыть'),
+                        callback_data='webhook:close',
+                    )
+                ]
+            )
+        return types.InlineKeyboardMarkup(inline_keyboard=rows)
 
     if target_subscription is not None:
         # Stale payment button: the route names the exact subscription whose
@@ -1972,19 +2038,19 @@ async def handle_extend_subscription(
         subscription = db_user.subscription
 
     if not subscription:
+        if entry_callback == MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK:
+            no_subscription_text = (
+                f'<b>{texts.t("SUBSCRIPTION_NONE", "❌ Нет активной подписки")}</b>\n\n'
+                'Оформите подписку, чтобы начать пользоваться VPN.'
+            )
+        else:
+            no_subscription_text = (
+                '🎯 <b>Пробный период заканчивается</b>\n\n'
+                'Чтобы продолжить пользоваться VPN, выберите подходящий тариф.'
+            )
         await callback.message.edit_text(
-            '🎯 <b>Пробный период заканчивается</b>\n\nЧтобы продолжить пользоваться VPN, выберите подходящий тариф.',
-            reply_markup=types.InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [types.InlineKeyboardButton(text=texts.MENU_BUY_SUBSCRIPTION, callback_data='menu_buy')],
-                    [
-                        types.InlineKeyboardButton(
-                            text=texts.t('WEBHOOK_CLOSE_BUTTON', '✖️ Закрыть'),
-                            callback_data='webhook:close',
-                        )
-                    ],
-                ]
-            ),
+            no_subscription_text,
+            reply_markup=_no_paid_tariff_keyboard(),
             parse_mode='HTML',
         )
         await callback.answer()
@@ -1995,22 +2061,19 @@ async def handle_extend_subscription(
         if subscription.tariff_id and settings.is_tariffs_mode():
             from .tariff_purchase import show_tariff_extend
 
-            await show_tariff_extend(callback, db_user, db, subscription_id=subscription.id)
+            await show_tariff_extend(
+                callback,
+                db_user,
+                db,
+                subscription_id=subscription.id,
+                state=state,
+                entry_callback=entry_callback,
+            )
             return
         # Триал без тарифа — предлагаем выбрать
         await callback.message.edit_text(
             '🎯 <b>Пробный период заканчивается</b>\n\nЧтобы продолжить пользоваться VPN, выберите подходящий тариф.',
-            reply_markup=types.InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [types.InlineKeyboardButton(text=texts.MENU_BUY_SUBSCRIPTION, callback_data='menu_buy')],
-                    [
-                        types.InlineKeyboardButton(
-                            text=texts.t('WEBHOOK_CLOSE_BUTTON', '✖️ Закрыть'),
-                            callback_data='webhook:close',
-                        )
-                    ],
-                ]
-            ),
+            reply_markup=_no_paid_tariff_keyboard(),
             parse_mode='HTML',
         )
         await callback.answer()
@@ -2032,7 +2095,14 @@ async def handle_extend_subscription(
             # У подписки есть тариф - перенаправляем на продление по тарифу
             from .tariff_purchase import show_tariff_extend
 
-            await show_tariff_extend(callback, db_user, db, subscription_id=subscription.id)
+            await show_tariff_extend(
+                callback,
+                db_user,
+                db,
+                subscription_id=subscription.id,
+                state=state,
+                entry_callback=entry_callback,
+            )
             return
 
     if settings.is_tariffs_mode():
@@ -2050,7 +2120,7 @@ async def handle_extend_subscription(
                             callback_data='tariff_switch',
                         )
                     ],
-                    [types.InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')],
+                    [types.InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)],
                 ]
             ),
             parse_mode='HTML',
@@ -2177,7 +2247,12 @@ async def handle_extend_subscription(
 
     await callback.message.edit_text(
         message_text,
-        reply_markup=get_extend_subscription_keyboard_with_prices(db_user.language, renewal_prices),
+        reply_markup=get_extend_subscription_keyboard_with_prices(
+            db_user.language,
+            renewal_prices,
+            back_callback=back_callback,
+            entry_callback=entry_callback,
+        ),
         parse_mode='HTML',
     )
 
@@ -2190,7 +2265,17 @@ async def confirm_extend_subscription(
     if not callback.data:
         await callback.answer('⚠ Ошибка данных', show_alert=True)
         return
-    days = int(callback.data.split('_')[2])
+    head, _, origin_token = callback.data.partition(':')
+    if not head.startswith('extend_period_'):
+        await callback.answer('⚠ Ошибка данных', show_alert=True)
+        return
+    try:
+        days = int(head.removeprefix('extend_period_'))
+    except ValueError:
+        await callback.answer('⚠ Ошибка данных', show_alert=True)
+        return
+    entry_callback = normalize_extend_entry_callback(origin_token.split(':')[0] if origin_token else None)
+    back_callback = extend_back_callback(entry_callback)
     texts = get_texts(db_user.language)
 
     # Block classic subscription renewal when tariff mode is active
@@ -2310,6 +2395,7 @@ async def confirm_extend_subscription(
             'traffic_limit_gb': renewal_traffic_gb,
             'traffic_gb': renewal_traffic_gb,
             'countries': list(subscription.connected_squads or []),
+            'extend_entry_callback': entry_callback,
         }
 
         await _show_insufficient_checkout(
@@ -2321,6 +2407,7 @@ async def confirm_extend_subscription(
             message_text,
             resume_callback=None,
             state=state,
+            back_callback=back_callback,
         )
         await callback.answer()
         return
@@ -2382,7 +2469,7 @@ async def confirm_extend_subscription(
         await callback.message.edit_text(
             '⚠ Произошла ошибка при продлении подписки. Проверьте статус подписки '
             'в разделе «Моя подписка» и не оплачивайте заказ повторно.',
-            reply_markup=get_back_keyboard(db_user.language),
+            reply_markup=get_back_keyboard(db_user.language, callback_data=back_callback),
         )
         await callback.answer()
         return
@@ -2409,7 +2496,10 @@ async def confirm_extend_subscription(
             f' (включая доп. скидку {offer_pct}%: -{texts.format_price(promo_offer_discount, round_kopeks=False)})'
         )
 
-    await callback.message.edit_text(success_message, reply_markup=get_back_keyboard(db_user.language))
+    await callback.message.edit_text(
+        success_message,
+        reply_markup=get_back_keyboard(db_user.language, callback_data=back_callback),
+    )
 
     logger.info(
         '✅ Пользователь продлил подписку на дней за ₽',
@@ -2745,6 +2835,7 @@ async def _show_insufficient_checkout(
     *,
     resume_callback: str | None,
     state: FSMContext | None = None,
+    back_callback: str | None = None,
 ) -> None:
     """Save the confirmed cart and open a bound top-up screen.
 
@@ -2761,7 +2852,13 @@ async def _show_insufficient_checkout(
 
         await clear_checkout_state(state, finish_input=True)
         if not await _supports_missing_topup_amount(db, db_user, missing_kopeks):
-            shown = await _show_amount_select_screen(callback.message, db_user, db, None)
+            shown = await _show_amount_select_screen(
+                callback.message,
+                db_user,
+                db,
+                None,
+                back_callback=back_callback or 'menu_subscription',
+            )
             if shown and state is not None:
                 await state.set_state(BalanceStates.waiting_for_amount)
                 await state.update_data(
@@ -2776,6 +2873,7 @@ async def _show_insufficient_checkout(
                 db_user.language,
                 resume_callback=resume_callback,
                 amount_kopeks=missing_kopeks,
+                back_callback=back_callback,
             ),
             parse_mode='HTML',
         )
@@ -2785,7 +2883,7 @@ async def _show_insufficient_checkout(
     if not token:
         await callback.message.edit_text(
             '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
-            reply_markup=get_back_keyboard(db_user.language),
+            reply_markup=get_back_keyboard(db_user.language, callback_data=back_callback or 'back_to_menu'),
             parse_mode='HTML',
         )
         return
@@ -2807,7 +2905,13 @@ async def _show_insufficient_checkout(
     if not supports_missing:
         # Tiny shortage (e.g. 0.99 ₽) has no valid provider amount: show quick
         # sums instead of a method list that would reject the amount.
-        shown = await _show_amount_select_screen(callback.message, db_user, db, token)
+        shown = await _show_amount_select_screen(
+            callback.message,
+            db_user,
+            db,
+            token,
+            back_callback=back_callback or 'menu_subscription',
+        )
         if shown and state is not None:
             # The amount screen is also the manual-entry prompt: remember the
             # token so a typed amount stays bound to this checkout instead of
@@ -2828,6 +2932,7 @@ async def _show_insufficient_checkout(
                 resume_callback=resume_callback,
                 amount_kopeks=missing_kopeks,
                 has_saved_cart=True,
+                back_callback=back_callback,
             ),
             token,
         ),
@@ -2859,6 +2964,13 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
     # Снимаем до возможного rollback: после него ORM-объект протухает.
     purchase_user_id = db_user.id
     purchase_user_language = db_user.language
+    extend_origin_present = bool(data.get('cart_mode') == 'extend' or data.get('extend_entry_callback'))
+    extend_back = (
+        extend_back_callback(normalize_extend_entry_callback(data.get('extend_entry_callback')))
+        if extend_origin_present
+        else None
+    )
+    default_back_callback = extend_back or 'back_to_menu'
 
     await save_subscription_checkout_draft(db_user.id, dict(data))
     resume_callback = 'subscription_resume_checkout' if should_offer_checkout_resume(db_user, True) else None
@@ -2867,7 +2979,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
     if period_days is None:
         await callback.message.edit_text(
             texts.t('SUBSCRIPTION_PURCHASE_ERROR', 'Ошибка при оформлении подписки. Попробуйте начать сначала.'),
-            reply_markup=get_back_keyboard(db_user.language),
+            reply_markup=get_back_keyboard(db_user.language, callback_data=default_back_callback),
         )
         await callback.answer()
         return
@@ -3045,6 +3157,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
             message_text,
             resume_callback=resume_callback,
             state=state,
+            back_callback=extend_back,
         )
         await callback.answer()
         return
@@ -3073,7 +3186,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
     if checkout_busy:
         await callback.message.edit_text(
             '⚠️ Этот заказ уже обрабатывается оплатой. Дождитесь результата и не оплачивайте повторно.',
-            reply_markup=get_back_keyboard(db_user.language),
+            reply_markup=get_back_keyboard(db_user.language, callback_data=default_back_callback),
             parse_mode='HTML',
         )
         await callback.answer()
@@ -3130,6 +3243,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                 message_text,
                 resume_callback=resume_callback,
                 state=state,
+                back_callback=extend_back,
             )
             await callback.answer()
             return
@@ -3172,7 +3286,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                         'COUNTRIES_MINIMUM_REQUIRED',
                         '❌ Нельзя отключить все страны. Должна быть подключена хотя бы одна страна.',
                     ),
-                    reply_markup=get_back_keyboard(db_user.language),
+                    reply_markup=get_back_keyboard(db_user.language, callback_data=default_back_callback),
                 )
                 if await _refund_failed_purchase(
                     db,
@@ -3295,7 +3409,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                         'COUNTRIES_MINIMUM_REQUIRED',
                         '❌ Нельзя отключить все страны. Должна быть подключена хотя бы одна страна.',
                     ),
-                    reply_markup=get_back_keyboard(db_user.language),
+                    reply_markup=get_back_keyboard(db_user.language, callback_data=default_back_callback),
                 )
                 if await _refund_failed_purchase(
                     db,
@@ -3572,7 +3686,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                     'SUBSCRIPTION_LINK_GENERATING_NOTICE',
                     "{purchase_text}\n\nСсылка генерируется, перейдите в раздел 'Моя подписка' через несколько секунд.",
                 ).format(purchase_text=purchase_text),
-                reply_markup=get_back_keyboard(db_user.language),
+                reply_markup=get_back_keyboard(db_user.language, callback_data=default_back_callback),
             )
 
         purchase_completed = True
@@ -3601,7 +3715,10 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                 promo_state=promo_state,
                 user_id=purchase_user_id,
             )
-        await callback.message.edit_text(texts.ERROR, reply_markup=get_back_keyboard(purchase_user_language))
+        await callback.message.edit_text(
+            texts.ERROR,
+            reply_markup=get_back_keyboard(purchase_user_language, callback_data=default_back_callback),
+        )
 
     if purchase_completed or purchase_persisted:
         # Consume the exact cart version this confirmation was based on.  A
@@ -3640,13 +3757,18 @@ async def resume_subscription_checkout(
         await callback.answer(texts.NO_SAVED_SUBSCRIPTION_ORDER, show_alert=True)
         return
 
+    preserve_extend_origin(prepared_data, draft)
+    cancel_back_callback = extend_back_callback_from_data(prepared_data) or extend_back_callback_from_data(draft)
     await state.set_data(prepared_data)
     await state.set_state(SubscriptionStates.confirming_purchase)
     await save_subscription_checkout_draft(db_user.id, prepared_data)
 
     await callback.message.edit_text(
         summary_text,
-        reply_markup=get_subscription_confirm_keyboard(db_user.language),
+        reply_markup=get_subscription_confirm_keyboard(
+            db_user.language,
+            cancel_callback=subscription_cancel_callback(cancel_back_callback),
+        ),
         parse_mode='HTML',
     )
 
@@ -3781,12 +3903,35 @@ async def clear_saved_cart(callback: types.CallbackQuery, state: FSMContext, db_
     # NOTE: Intentionally deletes ALL carts (global + per-subscription cascade)
     # because this is an explicit user action ("clear my cart").  In multi-tariff
     # mode the user expects a full reset, not per-subscription cleanup.
+    state_data = None
+    try:
+        state_data = await state.get_data()
+    except Exception:
+        state_data = None
+    cart_data = None
+    try:
+        cart_data = await user_cart_service.get_user_cart(db_user.id)
+    except Exception:
+        cart_data = None
+    extend_origin_present = False
+    extend_entry_callback = None
+    for source in (cart_data, state_data):
+        if not isinstance(source, dict):
+            continue
+        if source.get('extend_entry_callback') is not None or source.get('cart_mode') == 'extend':
+            extend_origin_present = True
+            extend_entry_callback = normalize_extend_entry_callback(source.get('extend_entry_callback'))
+            break
+
     await state.clear()
     await user_cart_service.delete_user_cart(db_user.id)
 
-    from app.handlers.menu import show_main_menu
+    if extend_origin_present and extend_back_callback(extend_entry_callback) == 'menu_subscription':
+        await show_subscription_info(callback, db_user, db, state)
+    else:
+        from app.handlers.menu import show_main_menu
 
-    await show_main_menu(callback, db_user, db)
+        await show_main_menu(callback, db_user, db)
 
     await callback.answer('🗑️ Корзина очищена')
 
@@ -4980,7 +5125,10 @@ def register_handlers(dp: Dispatcher):
 
     dp.callback_query.register(execute_change_devices, F.data.startswith('confirm_change_devices_'))
 
-    dp.callback_query.register(handle_extend_subscription, F.data == 'subscription_extend')
+    dp.callback_query.register(
+        handle_extend_subscription,
+        F.data.in_([SUBSCRIPTION_EXTEND_CALLBACK, MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK]),
+    )
 
     dp.callback_query.register(handle_reset_traffic, F.data == 'subscription_reset_traffic')
 
@@ -5045,7 +5193,7 @@ def register_handlers(dp: Dispatcher):
 
     dp.callback_query.register(handle_subscription_config_back, F.data == 'subscription_config_back')
 
-    dp.callback_query.register(handle_subscription_cancel, F.data == 'subscription_cancel')
+    dp.callback_query.register(handle_subscription_cancel, F.data.in_(SUBSCRIPTION_CANCEL_CALLBACKS))
 
     dp.callback_query.register(set_autopay_days, F.data.startswith('autopay_days_'))
 

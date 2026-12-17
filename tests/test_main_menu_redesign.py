@@ -1,5 +1,3 @@
-from aiogram.types import InlineKeyboardButton
-
 from app.config import settings
 from app.keyboards.inline import get_main_menu_keyboard, get_subscription_keyboard
 from app.services.support_settings_service import SupportSettingsService
@@ -29,7 +27,7 @@ def _callbacks(keyboard):
     return [[button.callback_data for button in row] for row in keyboard.inline_keyboard]
 
 
-def test_main_menu_has_connect_subscription_topup_and_support_rows(monkeypatch):
+def test_main_menu_has_connect_subscription_extend_and_support_rows(monkeypatch):
     """The customer menu keeps its four primary actions in the agreed row layout."""
     _prepare_menu(monkeypatch)
 
@@ -37,15 +35,16 @@ def test_main_menu_has_connect_subscription_topup_and_support_rows(monkeypatch):
 
     assert _callbacks(keyboard)[:3] == [
         ['subscription_connect'],
-        ['menu_subscription', 'balance_topup'],
+        ['menu_subscription', 'main_menu_subscription_extend'],
         ['menu_support'],
     ]
     assert [[button.text for button in row] for row in keyboard.inline_keyboard[:3]] == [
         ['Подключиться'],
-        ['Подписка', 'Пополнить'],
+        ['Подписка', 'Продлить'],
         ['Техподдержка'],
     ]
     assert all('menu_balance' not in row for row in _callbacks(keyboard))
+    assert all('balance_topup' not in row for row in _callbacks(keyboard))
 
 
 def test_main_menu_keeps_admin_panel_separate(monkeypatch):
@@ -126,18 +125,47 @@ def test_trial_subscription_buy_button_is_primary_with_renew_icon(monkeypatch):
     assert buy.icon_custom_emoji_id == '5334552404736104314'
 
 
-def test_topup_entry_is_a_callback_not_a_balance_screen(monkeypatch):
-    """The main-menu top-up action opens payment methods directly, not balance/history."""
-    _prepare_menu(monkeypatch)
-    keyboard = get_main_menu_keyboard(language='ru', has_active_subscription=True, subscription_is_active=True)
+def test_main_menu_extend_button_copies_subscription_extend_without_style(monkeypatch):
+    """В главном меню на месте «Пополнить» — копия «Продлить подписку» без style."""
+    from types import SimpleNamespace
 
-    topup = next(
-        button for row in keyboard.inline_keyboard for button in row if button.callback_data == 'balance_topup'
+    _prepare_menu(monkeypatch)
+    monkeypatch.setattr(type(settings), 'is_subscription_revoke_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: False)
+    sub = SimpleNamespace(
+        id=1,
+        tariff=None,
+        tariff_id=None,
+        status='active',
+        actual_status='active',
+        traffic_limit_gb=0,
+        end_date=None,
+        is_daily_paused=False,
     )
 
-    assert isinstance(topup, InlineKeyboardButton)
-    assert topup.url is None
-    assert topup.web_app is None
+    main_keyboard = get_main_menu_keyboard(language='ru', has_active_subscription=True, subscription_is_active=True)
+    main_extend = next(
+        button
+        for row in main_keyboard.inline_keyboard
+        for button in row
+        if button.callback_data == 'main_menu_subscription_extend'
+    )
+    subscription_keyboard = get_subscription_keyboard('ru', has_subscription=True, subscription=sub)
+    subscription_extend = next(
+        button
+        for row in subscription_keyboard.inline_keyboard
+        for button in row
+        if button.callback_data == 'subscription_extend'
+    )
+
+    assert main_extend.text == 'Продлить'
+    assert main_extend.icon_custom_emoji_id == '5334552404736104314'
+    assert main_extend.icon_custom_emoji_id == subscription_extend.icon_custom_emoji_id
+    assert main_extend.style is None
+    assert main_extend.url is None
+    assert main_extend.web_app is None
+    assert subscription_extend.text == 'Продлить подписку'
+    assert subscription_extend.style == 'primary'
 
 
 def test_subscription_screen_hides_gift_and_tariff_tab_and_exposes_extracted_items(monkeypatch):
@@ -177,7 +205,7 @@ def test_connect_without_subscription_leads_to_subscription_screen(monkeypatch):
 
 
 def test_subscription_screen_uses_short_labels_and_row_layout(monkeypatch):
-    """Минималистичная клавиатура: Продлить / Устройства+Автоплатёж / Перевыпустить+Промокод / Назад."""
+    """Минималистичная клавиатура: Продлить / Устройства+Пополнить / Перевыпустить+Промокод / Назад."""
     from types import SimpleNamespace
 
     monkeypatch.setattr(type(settings), 'is_subscription_revoke_enabled', lambda self: True)
@@ -198,6 +226,40 @@ def test_subscription_screen_uses_short_labels_and_row_layout(monkeypatch):
     rows = [[(button.text, button.callback_data) for button in row] for row in keyboard.inline_keyboard]
 
     assert rows[0] == [('Продлить подписку', 'subscription_extend')]
-    assert rows[1] == [('Устройства', 'subscription_manage_devices'), ('Автоплатёж', 'subscription_autopay')]
+    assert rows[1] == [('Устройства', 'subscription_manage_devices'), ('Пополнить', 'balance_topup')]
     assert rows[-2] == [('Перевыпустить', 'subscription_revoke'), ('Промокод', 'menu_promocode')]
     assert rows[-1][0][1] == 'back_to_menu'
+
+
+def test_subscription_topup_button_copies_main_menu_design(monkeypatch):
+    """В меню «Подписка» кнопка «Пополнить» сохраняет прежний дизайн и заменяет автоплатёж."""
+    from types import SimpleNamespace
+
+    _prepare_menu(monkeypatch)
+    monkeypatch.setattr(type(settings), 'is_subscription_revoke_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: False)
+    sub = SimpleNamespace(
+        id=1,
+        tariff=None,
+        tariff_id=None,
+        status='active',
+        actual_status='active',
+        traffic_limit_gb=0,
+        end_date=None,
+        is_daily_paused=False,
+    )
+
+    subscription_keyboard = get_subscription_keyboard('ru', has_subscription=True, subscription=sub)
+    subscription_topup = next(
+        button
+        for row in subscription_keyboard.inline_keyboard
+        for button in row
+        if button.callback_data == 'balance_topup'
+    )
+
+    assert subscription_topup.text == 'Пополнить'
+    assert subscription_topup.callback_data == 'balance_topup'
+    assert subscription_topup.icon_custom_emoji_id == '5258500422393415126'
+    assert 'subscription_autopay' not in [
+        button.callback_data for row in subscription_keyboard.inline_keyboard for button in row
+    ]

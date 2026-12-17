@@ -65,7 +65,8 @@ def test_active_keyboard_keeps_current_actions(monkeypatch):
 
     assert 'subscription_extend' in callbacks
     assert 'subscription_manage_devices' in callbacks
-    assert 'subscription_autopay' in callbacks
+    assert 'balance_topup' in callbacks
+    assert 'subscription_autopay' not in callbacks
     assert 'subscription_revoke' in callbacks
     assert 'menu_buy' not in callbacks
 

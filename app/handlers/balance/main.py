@@ -480,6 +480,8 @@ async def _show_amount_select_screen(
     db_user: User,
     db: AsyncSession,
     checkout_token: str | None = None,
+    *,
+    back_callback: str = 'menu_subscription',
 ) -> bool:
     """Экран выбора суммы пополнения.
 
@@ -501,7 +503,7 @@ async def _show_amount_select_screen(
             db_user.balance_kopeks,
             has_direct_methods=False,
         )
-        keyboard = get_payment_methods_keyboard(0, db_user.language, back_callback='back_to_menu')
+        keyboard = get_payment_methods_keyboard(0, db_user.language, back_callback=back_callback)
         await _edit_payment_screen(target, full_text, keyboard)
         return False
 
@@ -520,7 +522,7 @@ async def _show_amount_select_screen(
     amounts = [amount for amount in DEFAULT_QUICK_AMOUNTS if min_bound <= amount <= max_bound]
     text = topup_amount_select_text(db_user.balance_kopeks, min_bound, max_bound)
     keyboard = bind_buttons(
-        get_topup_sum_keyboard(db_user.language, amounts, back_callback='back_to_menu'),
+        get_topup_sum_keyboard(db_user.language, amounts, back_callback=back_callback),
         checkout_token,
     )
 
@@ -545,7 +547,7 @@ async def show_topup_amount_select(
         keyboard = []
         if support_url:
             keyboard.append([styled_button('restricted:appeal', '🆘 Обжаловать', url=support_url)])
-        keyboard.append([styled_button('nav:back', texts.BACK, callback_data='back_to_menu')])
+        keyboard.append([styled_button('nav:back', texts.BACK, callback_data='menu_subscription')])
 
         await callback.message.edit_text(
             payment_methods_unavailable_text(reason),

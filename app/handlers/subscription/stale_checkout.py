@@ -135,6 +135,7 @@ async def _render_expired(callback, state, db_user, db, route: dict) -> bool:
                     db,
                     None,
                     target_subscription=subscription,
+                    entry_callback=route.get('extend_entry_callback'),
                 )
                 return True
         # No trustworthy target: do not render periods that confirmation would

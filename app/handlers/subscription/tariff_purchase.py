@@ -48,10 +48,18 @@ from app.utils.decorators import error_handler
 from app.utils.formatters import format_days_declension
 from app.utils.formatting import format_period, format_price_kopeks, format_traffic
 from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
+from app.utils.miniapp_buttons import MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK
 from app.utils.payment_utils import DEFAULT_TOPUP_MAX_KOPEKS, DEFAULT_TOPUP_MIN_KOPEKS
 from app.utils.promo_offer import get_user_active_promo_discount_percent
 from app.utils.subscription_time import local_days_until
 from app.utils.timezone import format_local_datetime
+
+from .common import (
+    append_extend_origin,
+    extend_back_callback,
+    normalize_extend_entry_callback,
+    resolve_extend_origin_from_callback,
+)
 
 
 logger = structlog.get_logger(__name__)
@@ -612,6 +620,7 @@ def get_tariff_extend_insufficient_balance_keyboard(
     period: int,
     language: str,
     missing_kopeks: int = 0,
+    back_callback: str | None = None,
 ) -> InlineKeyboardMarkup:
     """Клавиатура «Недостаточно средств» при продлении тарифа.
 
@@ -627,7 +636,7 @@ def get_tariff_extend_insufficient_balance_keyboard(
     упирается в «Выберите подписку» и ничего не перерисовывает.
     """
     texts = get_texts(language)
-    back_callback = (
+    resolved_back_callback = back_callback or (
         f'se:{subscription_id}' if settings.is_multi_tariff_enabled() and subscription_id else 'subscription_extend'
     )
 
@@ -650,7 +659,7 @@ def get_tariff_extend_insufficient_balance_keyboard(
                     icon_custom_emoji_id='5332588449335628124',
                 )
             ],
-            [InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)],
+            [InlineKeyboardButton(text=texts.BACK, callback_data=resolved_back_callback)],
         ]
     )
 
@@ -2304,6 +2313,7 @@ async def _new_tariff_extend_quote(
     max_price_kopeks: int,
     bound_token: str | None = None,
     discover_bound_token: bool = True,
+    entry_callback: str | None = None,
 ) -> str | None:
     if bound_token is None and discover_bound_token:
         bound_token = await find_bound_checkout_token(
@@ -2321,6 +2331,7 @@ async def _new_tariff_extend_quote(
         subscription_id=subscription_id,
         max_price_kopeks=max_price_kopeks,
         bound_checkout_token=bound_token,
+        extend_entry_callback=normalize_extend_entry_callback(entry_callback),
     )
 
 
@@ -3225,6 +3236,8 @@ def get_tariff_extend_keyboard(
     db_user: User | None = None,
     subscription_device_limit: int | None = None,
     subscription_id: int | None = None,
+    back_callback: str = 'menu_subscription',
+    entry_callback: str | None = None,
 ) -> InlineKeyboardMarkup:
     """Создает клавиатуру выбора периода для продления по тарифу с учетом скидок по периодам."""
     from app.services.pricing_engine import PricingEngine
@@ -3278,14 +3291,17 @@ def get_tariff_extend_keyboard(
             [
                 InlineKeyboardButton(
                     text=button_text,
-                    callback_data=f'tariff_extend:{subscription_id}:{tariff.id}:{period}',
+                    callback_data=append_extend_origin(
+                        f'tariff_extend:{subscription_id}:{tariff.id}:{period}',
+                        entry_callback,
+                    ),
                     style='primary' if is_primary_period else None,
                     icon_custom_emoji_id=button_icon,
                 )
             ]
         )
 
-    buttons.append([InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')])
+    buttons.append([InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)])
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -3296,6 +3312,7 @@ def get_tariff_extend_confirm_keyboard(
     period: int,
     language: str,
     quote_id: str | None = None,
+    back_callback: str = 'subscription_extend',
 ) -> InlineKeyboardMarkup:
     """Создает клавиатуру подтверждения продления по тарифу.
 
@@ -3315,7 +3332,7 @@ def get_tariff_extend_confirm_keyboard(
                 )
             ]
         )
-    rows.append([InlineKeyboardButton(text=texts.CANCEL, callback_data='subscription_extend')])
+    rows.append([InlineKeyboardButton(text=texts.CANCEL, callback_data=back_callback)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3324,6 +3341,9 @@ async def show_tariff_extend(
     db_user: User,
     db: AsyncSession,
     subscription_id: int | None = None,
+    *,
+    state: FSMContext | None = None,
+    entry_callback: str | None = None,
 ):
     """Показывает экран продления по текущему тарифу.
 
@@ -3332,6 +3352,11 @@ async def show_tariff_extend(
     Без явного ID в мультитарифе пробуем взять его из ``se:{id}``.
     """
     texts = get_texts(db_user.language)
+    if entry_callback is None:
+        entry_callback = resolve_extend_origin_from_callback(getattr(callback, 'data', None))
+    else:
+        entry_callback = normalize_extend_entry_callback(entry_callback)
+    back_callback = extend_back_callback(entry_callback)
 
     if subscription_id is not None:
         subscription = await get_subscription_by_id_for_user(db, subscription_id, db_user.id)
@@ -3371,7 +3396,7 @@ async def show_tariff_extend(
                         ]
                     )
                 keyboard.append(
-                    [InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data='back_to_menu')]
+                    [InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data=back_callback)]
                 )
                 await callback.message.edit_text(
                     texts.t(
@@ -3411,7 +3436,7 @@ async def show_tariff_extend(
                 texts.t('TARIFF_RENEW_NO_TARIFFS', 'Нет доступных тарифов для продления'), show_alert=True
             )
             return
-        keyboard.append([InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data='back_to_menu')])
+        keyboard.append([InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data=back_callback)])
 
         await callback.message.edit_text(
             texts.t(
@@ -3446,7 +3471,7 @@ async def show_tariff_extend(
         keyboard = []
         for t in active_tariffs:
             keyboard.append([InlineKeyboardButton(text=f'📦 {t.name}', callback_data=f'tariff_select:{t.id}')])
-        keyboard.append([InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data='back_to_menu')])
+        keyboard.append([InlineKeyboardButton(text=texts.t('BACK_BUTTON', '◀️ Назад'), callback_data=back_callback)])
 
         await callback.message.edit_text(
             texts.t(
@@ -3500,6 +3525,8 @@ async def show_tariff_extend(
             db_user=db_user,
             subscription_device_limit=actual_device_limit,
             subscription_id=subscription.id,
+            back_callback=back_callback,
+            entry_callback=entry_callback,
         ),
         parse_mode='HTML',
     )
@@ -3515,17 +3542,40 @@ async def select_tariff_extend_period(
 ):
     """Обрабатывает выбор периода для продления."""
     texts = get_texts(db_user.language)
-    # tariff_extend:{sub_id}:{tariff_id}[:{period}]
-    parts = callback.data.split(':')
-    sub_id = int(parts[1])
-    tariff_id = int(parts[2])
+    # tariff_extend:{sub_id}:{tariff_id}[:{period}][:m]
+    parts = (callback.data or '').split(':')
+    if len(parts) < 3:
+        await callback.answer('⚠ Ошибка данных', show_alert=True)
+        return
+    try:
+        sub_id = int(parts[1])
+        tariff_id = int(parts[2])
+    except ValueError:
+        await callback.answer('⚠ Ошибка данных', show_alert=True)
+        return
+    entry_callback = resolve_extend_origin_from_callback(callback.data)
+    back_callback = extend_back_callback(entry_callback)
+    period_parts = parts[3:]
+    if period_parts and period_parts[-1] in ('m', MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK):
+        period_parts = period_parts[:-1]
 
     # Кнопка «Назад» шлёт tariff_extend:{sub_id}:{tariff_id} без периода — экран выбора периода
-    if len(parts) < 4:
-        await show_tariff_extend(callback, db_user, db, subscription_id=sub_id)
+    if not period_parts:
+        await show_tariff_extend(
+            callback,
+            db_user,
+            db,
+            subscription_id=sub_id,
+            state=state,
+            entry_callback=entry_callback,
+        )
         return
 
-    period = int(parts[3])
+    try:
+        period = int(period_parts[0])
+    except ValueError:
+        await callback.answer('⚠ Ошибка данных', show_alert=True)
+        return
 
     tariff = await get_tariff_by_id(db, tariff_id)
     if not tariff or not tariff.is_active:
@@ -3572,9 +3622,10 @@ async def select_tariff_extend_period(
             tariff_id=tariff_id,
             period=period,
             max_price_kopeks=final_price,
+            entry_callback=entry_callback,
         )
         if not quote_id:
-            await _show_quote_unavailable(callback, db_user, back_callback='subscription_extend')
+            await _show_quote_unavailable(callback, db_user, back_callback=back_callback)
             return
         await callback.message.edit_text(
             texts.t(
@@ -3593,7 +3644,12 @@ async def select_tariff_extend_period(
                 after=texts.format_price(user_balance - final_price, round_kopeks=False),
             ),
             reply_markup=get_tariff_extend_confirm_keyboard(
-                subscription.id, tariff_id, period, db_user.language, quote_id=quote_id
+                subscription.id,
+                tariff_id,
+                period,
+                db_user.language,
+                quote_id=quote_id,
+                back_callback=back_callback,
             ),
             parse_mode='HTML',
         )
@@ -3616,12 +3672,13 @@ async def select_tariff_extend_period(
             'device_limit': actual_device_limit,
             'allowed_squads': tariff.allowed_squads or [],
             'discount_percent': discount_percent,
+            'extend_entry_callback': entry_callback,
         }
         token, checkout_enabled = await _start_tariff_checkout(db_user, cart_data, state)
         if checkout_enabled and not token:
             await callback.message.edit_text(
                 '⚠️ Не удалось сохранить заказ для оплаты. Попробуйте ещё раз через минуту.',
-                reply_markup=get_back_keyboard(db_user.language),
+                reply_markup=get_back_keyboard(db_user.language, callback_data=back_callback),
                 parse_mode='HTML',
             )
             await callback.answer()
@@ -3648,6 +3705,7 @@ async def select_tariff_extend_period(
                     period,
                     db_user.language,
                     missing_kopeks=missing,
+                    back_callback=back_callback,
                 ),
                 token,
             ),
@@ -3682,6 +3740,8 @@ async def confirm_tariff_extend(
     if not quote or quote.get('action') != 'tariff_extend':
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
         return
+    entry_callback = normalize_extend_entry_callback(quote.get('extend_entry_callback'))
+    back_callback = extend_back_callback(entry_callback)
     sub_id = quote.get('subscription_id')
     tariff_id = quote.get('tariff_id')
     period = quote.get('period_days')
@@ -3778,9 +3838,10 @@ async def confirm_tariff_extend(
             max_price_kopeks=final_price,
             bound_token=quote.get('bound_checkout_token'),
             discover_bound_token=False,
+            entry_callback=entry_callback,
         )
         if not quote_id:
-            await _show_quote_unavailable(callback, db_user, back_callback='subscription_extend')
+            await _show_quote_unavailable(callback, db_user, back_callback=back_callback)
             return
         await callback.message.edit_text(
             confirmation_text,
@@ -3790,6 +3851,7 @@ async def confirm_tariff_extend(
                 period,
                 db_user.language,
                 quote_id=quote_id,
+                back_callback=back_callback,
             ),
             parse_mode='HTML',
         )
@@ -6252,6 +6314,8 @@ async def return_to_saved_tariff_cart(
     texts = get_texts(db_user.language)
     cart_mode = cart_data.get('cart_mode')
     tariff_id = cart_data.get('tariff_id')
+    entry_callback = normalize_extend_entry_callback(cart_data.get('extend_entry_callback'))
+    back_callback = extend_back_callback(entry_callback)
 
     if not tariff_id:
         await callback.answer(
@@ -6334,6 +6398,7 @@ async def return_to_saved_tariff_cart(
                         period,
                         db_user.language,
                         missing_kopeks=missing,
+                        back_callback=back_callback,
                     ),
                     checkout_token,
                 ),
@@ -6443,9 +6508,10 @@ async def return_to_saved_tariff_cart(
             max_price_kopeks=total_price,
             bound_token=cart_data.get('checkout_id'),
             discover_bound_token=False,
+            entry_callback=entry_callback,
         )
         if not quote_id:
-            await _show_quote_unavailable(callback, db_user)
+            await _show_quote_unavailable(callback, db_user, back_callback=back_callback)
             return
 
         await callback.message.edit_text(
@@ -6480,7 +6546,11 @@ async def return_to_saved_tariff_cart(
                     ],
                     [
                         InlineKeyboardButton(
-                            text=texts.BACK, callback_data=f'tariff_extend:{_extend_sub_id}:{tariff_id}'
+                            text=texts.BACK,
+                            callback_data=append_extend_origin(
+                                f'tariff_extend:{_extend_sub_id}:{tariff_id}',
+                                entry_callback,
+                            ),
                         )
                     ],
                 ]

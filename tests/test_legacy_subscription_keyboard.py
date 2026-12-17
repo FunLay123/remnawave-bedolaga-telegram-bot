@@ -74,13 +74,14 @@ def test_expired_legacy_subscription_still_moves_to_tariff(monkeypatch):
     assert 'subscription_extend' not in cbs
 
 
-def test_subscription_with_tariff_keeps_renew_and_autopay(monkeypatch):
+def test_subscription_with_tariff_keeps_renew_and_topup(monkeypatch):
     _patch_mode(monkeypatch, tariffs=True)
 
     cbs = _keyboard(_sub(tariff_id=7))
 
     assert 'subscription_extend' in cbs
-    assert 'subscription_autopay' in cbs
+    assert 'balance_topup' in cbs
+    assert 'subscription_autopay' not in cbs
     assert 'instant_switch' not in cbs, 'вкладка «Тариф» скрыта'
 
 

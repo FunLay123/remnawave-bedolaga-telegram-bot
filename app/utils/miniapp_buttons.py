@@ -266,6 +266,7 @@ def build_miniapp_or_callback_button(
 
 
 SUBSCRIPTION_EXTEND_CALLBACK = 'subscription_extend'
+MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK = 'main_menu_subscription_extend'
 
 
 def build_subscription_extend_button(

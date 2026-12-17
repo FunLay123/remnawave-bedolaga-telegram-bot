@@ -310,6 +310,8 @@ async def remember_checkout_route(user_id: int, cart: dict, token: str) -> bool:
     if client is None:
         return False
     payload = {'user_id': int(user_id), **checkout_binding(cart)}
+    if isinstance(cart, dict) and cart.get('extend_entry_callback'):
+        payload['extend_entry_callback'] = cart['extend_entry_callback']
     try:
         await client.setex(_route_key(user_id, token), _ROUTE_TTL, json.dumps(payload))
         return True
@@ -1216,6 +1218,7 @@ async def save_manual_quote(
     match_without_subscription: bool = False,
     max_price_kopeks: int = 0,
     bound_checkout_token: str | None = None,
+    extend_entry_callback: str | None = None,
 ) -> str | None:
     """Freeze the identity and maximum price of a manual confirmation.
 
@@ -1242,6 +1245,8 @@ async def save_manual_quote(
         'max_price_kopeks': max(0, int(max_price_kopeks or 0)),
         'bound_checkout_token': _valid_token(bound_checkout_token),
     }
+    if extend_entry_callback is not None:
+        payload['extend_entry_callback'] = extend_entry_callback
     try:
         await client.setex(_quote_key(user_id, quote_id), _MANUAL_QUOTE_TTL, json.dumps(payload))
     except Exception:

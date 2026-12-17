@@ -17,7 +17,10 @@ from app.localization.texts import get_texts
 from app.utils.device_display import device_display_name
 from app.utils.formatters import format_number
 from app.utils.legacy_subscription import is_legacy_subscription as _legacy_subscription
-from app.utils.miniapp_buttons import build_miniapp_or_callback_button
+from app.utils.miniapp_buttons import (
+    MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
+    build_miniapp_or_callback_button,
+)
 from app.utils.payment_button_styles import apply_button_style
 from app.utils.price_display import PriceInfo, format_price_button
 from app.utils.pricing_utils import (
@@ -799,9 +802,9 @@ def get_main_menu_keyboard(
                 icon_custom_emoji_id='5431374840332302296',
             ),
             InlineKeyboardButton(
-                text='Пополнить',
-                callback_data='balance_topup',
-                icon_custom_emoji_id='5258500422393415126',
+                text='Продлить',
+                callback_data=MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
+                icon_custom_emoji_id='5334552404736104314',
             ),
         ],
     ]
@@ -1107,9 +1110,15 @@ def get_insufficient_balance_keyboard(
     amount_kopeks: int | None = None,
     has_saved_cart: bool = False,
     resume_text: str | None = None,
+    back_callback: str | None = None,
 ) -> InlineKeyboardMarkup:
     texts = get_texts(language)
-    keyboard = get_payment_methods_keyboard(amount_kopeks or 0, language)
+    resolved_back_callback = back_callback or 'back_to_menu'
+    keyboard = get_payment_methods_keyboard(
+        amount_kopeks or 0,
+        language,
+        back_callback=resolved_back_callback,
+    )
 
     back_row_index: int | None = None
 
@@ -1118,15 +1127,22 @@ def get_insufficient_balance_keyboard(
         if (
             len(last_row) == 1
             and isinstance(last_row[0], InlineKeyboardButton)
-            and last_row[0].callback_data in {'menu_balance', 'back_to_menu'}
+            and last_row[0].callback_data in {'menu_balance', 'back_to_menu', 'menu_subscription'}
         ):
-            keyboard.inline_keyboard[-1][0] = apply_button_style(
-                InlineKeyboardButton(
-                    text=texts.t('PAYMENT_RETURN_HOME_BUTTON', '🏠 На главную'),
-                    callback_data='back_to_menu',
-                ),
-                'success:main_menu',
-            )
+            if resolved_back_callback == 'back_to_menu':
+                back_button = apply_button_style(
+                    InlineKeyboardButton(
+                        text=texts.t('PAYMENT_RETURN_HOME_BUTTON', '🏠 На главную'),
+                        callback_data='back_to_menu',
+                    ),
+                    'success:main_menu',
+                )
+            else:
+                back_button = InlineKeyboardButton(
+                    text=texts.BACK,
+                    callback_data=resolved_back_callback,
+                )
+            keyboard.inline_keyboard[-1][0] = back_button
             back_row_index = len(keyboard.inline_keyboard) - 1
 
     # Если есть сохраненная корзина или передан resume_callback, добавляем кнопку возврата.
@@ -1174,7 +1190,7 @@ def get_subscription_keyboard(
 
     texts = get_texts(language)
     keyboard = []
-    autopay_button: InlineKeyboardButton | None = None
+    topup_button: InlineKeyboardButton | None = None
     hide_dead_actions = False
 
     # Покупка и пробный период живут не на главном экране, а здесь: человеку
@@ -1214,6 +1230,11 @@ def get_subscription_keyboard(
     if has_subscription:
         actual_status = (getattr(subscription, 'actual_status', None) or '').lower()
         hide_dead_actions = actual_status in ('expired', 'disabled')
+        topup_button = InlineKeyboardButton(
+            text='Пополнить',
+            callback_data='balance_topup',
+            icon_custom_emoji_id='5258500422393415126',
+        )
         happ_row = get_happ_download_button_row(texts)
         if happ_row and not hide_dead_actions:
             keyboard.append(happ_row)
@@ -1230,6 +1251,8 @@ def get_subscription_keyboard(
                     )
                 ]
             )
+            # Триалу устройства недоступны, поэтому «Пополнить» отдельным рядом.
+            keyboard.append([topup_button])
         else:
             # Проверяем, является ли тариф суточным
             tariff = getattr(subscription, 'tariff', None) if subscription else None
@@ -1271,7 +1294,7 @@ def get_subscription_keyboard(
                     ]
                 )
             else:
-                # Для обычного тарифа: [Продлить подписку], а «Автоплатёж» встаёт в ряд к «Устройства»
+                # Для обычного тарифа: [Продлить подписку], а «Пополнить» встаёт в ряд к «Устройства»
                 keyboard.append(
                     [
                         InlineKeyboardButton(
@@ -1282,26 +1305,22 @@ def get_subscription_keyboard(
                         )
                     ]
                 )
-                autopay_button = InlineKeyboardButton(
-                    text='Автоплатёж', callback_data='subscription_autopay', icon_custom_emoji_id='5454156248813432363'
-                )
 
-            # Истёкшей/отключённой подписке автоплатёж не нужен: включать его
-            # на неактивной подписке бессмысленно. Устройства оставляем только
+            # Истёкшей/отключённой подписке ряд устройств показываем только
             # когда лимит реально превышен — это единственный способ починить 3/1.
-            if hide_dead_actions:
-                autopay_button = None
+            # «Пополнить» при этом доступно в любом состоянии подписки.
             if not hide_dead_actions or devices_over_limit:
                 devices_row = [
                     InlineKeyboardButton(
                         text='Устройства',
                         callback_data='subscription_manage_devices',
                         icon_custom_emoji_id=DEVICES_BUTTON_ICON_ID,
-                    )
+                    ),
+                    topup_button,
                 ]
-                if autopay_button is not None:
-                    devices_row.append(autopay_button)
                 keyboard.append(devices_row)
+            else:
+                keyboard.append([topup_button])
             # Если автоплатёж уже был привязан, на неактивной подписке оставляем
             # вход только чтобы выключить его — иначе привязку не остановить.
             if hide_dead_actions and getattr(subscription, 'autopay_enabled', False):
@@ -1416,9 +1435,10 @@ def get_subscription_keyboard(
 def get_payment_methods_keyboard_with_cart(
     language: str = 'ru',
     amount_kopeks: int = 0,
+    back_callback: str = 'back_to_menu',
 ) -> InlineKeyboardMarkup:
     texts = get_texts(language)
-    keyboard = get_payment_methods_keyboard(amount_kopeks, language)
+    keyboard = get_payment_methods_keyboard(amount_kopeks, language, back_callback=back_callback)
     if not settings.CART_RESUME_ENABLED:
         return keyboard
 
@@ -1438,7 +1458,10 @@ def get_payment_methods_keyboard_with_cart(
     return keyboard
 
 
-def get_subscription_confirm_keyboard_with_cart(language: str = 'ru') -> InlineKeyboardMarkup:
+def get_subscription_confirm_keyboard_with_cart(
+    language: str = 'ru',
+    back_callback: str = 'subscription_config_back',
+) -> InlineKeyboardMarkup:
     texts = get_texts(language)
     rows = [[InlineKeyboardButton(text='✅ Подтвердить покупку', callback_data='subscription_confirm')]]
     if settings.CART_RESUME_ENABLED:
@@ -1447,7 +1470,7 @@ def get_subscription_confirm_keyboard_with_cart(language: str = 'ru') -> InlineK
         [
             InlineKeyboardButton(
                 text=texts.BACK,
-                callback_data='subscription_config_back',  # Изменили на возврат к настройке
+                callback_data=back_callback,
             )
         ]
     )
@@ -1459,6 +1482,7 @@ def get_insufficient_balance_keyboard_with_cart(
     amount_kopeks: int = 0,
     resume_callback: str | None = None,
     resume_text: str | None = None,
+    back_callback: str | None = None,
 ) -> InlineKeyboardMarkup:
     # Используем обновленную версию с флагом has_saved_cart=True
     keyboard = get_insufficient_balance_keyboard(
@@ -1467,6 +1491,7 @@ def get_insufficient_balance_keyboard_with_cart(
         has_saved_cart=settings.CART_RESUME_ENABLED,
         resume_callback=resume_callback,
         resume_text=resume_text,
+        back_callback=back_callback,
     )
     if not settings.CART_RESUME_ENABLED:
         return keyboard
@@ -1723,13 +1748,16 @@ def _get_device_declension(count: int) -> str:
     return 'устройств'
 
 
-def get_subscription_confirm_keyboard(language: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
+def get_subscription_confirm_keyboard(
+    language: str = DEFAULT_LANGUAGE,
+    cancel_callback: str = 'subscription_cancel',
+) -> InlineKeyboardMarkup:
     texts = get_texts(language)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text=texts.CONFIRM, callback_data='subscription_confirm'),
-                InlineKeyboardButton(text=texts.CANCEL, callback_data='subscription_cancel'),
+                InlineKeyboardButton(text=texts.CANCEL, callback_data=cancel_callback),
             ]
         ]
     )
@@ -3746,7 +3774,18 @@ def get_specific_app_keyboard(
     )
 
 
-def get_extend_subscription_keyboard_with_prices(language: str, prices: dict) -> InlineKeyboardMarkup:
+def _append_extend_origin_suffix(callback_data: str, entry_callback: str | None) -> str:
+    if entry_callback in (MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK, 'm'):
+        return f'{callback_data}:m'
+    return callback_data
+
+
+def get_extend_subscription_keyboard_with_prices(
+    language: str,
+    prices: dict,
+    back_callback: str = 'menu_subscription',
+    entry_callback: str | None = None,
+) -> InlineKeyboardMarkup:
     texts = get_texts(language)
     keyboard = []
 
@@ -3803,14 +3842,14 @@ def get_extend_subscription_keyboard_with_prices(language: str, prices: dict) ->
             [
                 InlineKeyboardButton(
                     text=button_text,
-                    callback_data=f'extend_period_{days}',
+                    callback_data=_append_extend_origin_suffix(f'extend_period_{days}', entry_callback),
                     icon_custom_emoji_id=button_icon,
                 )
             ]
         )
 
     pad_button_labels(keyboard, ('extend_period_',))
-    keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data='menu_subscription')])
+    keyboard.append([InlineKeyboardButton(text=texts.BACK, callback_data=back_callback)])
 
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
