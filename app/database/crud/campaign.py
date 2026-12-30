@@ -195,6 +195,10 @@ async def get_campaign_registration_by_user(
         select(AdvertisingCampaignRegistration)
         .options(selectinload(AdvertisingCampaignRegistration.campaign))
         .where(AdvertisingCampaignRegistration.user_id == user_id)
+        .order_by(
+            AdvertisingCampaignRegistration.created_at.asc(),
+            AdvertisingCampaignRegistration.id.asc(),
+        )
         .limit(1)
     )
     return result.scalar_one_or_none()

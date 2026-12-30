@@ -841,20 +841,21 @@ def get_campaign_bonus_type_keyboard(language: str = 'ru') -> InlineKeyboardMark
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_BALANCE', '💰 Бонус на баланс'),
+                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_BALANCE_INACTIVE', '💰 Бонус на баланс (нерабочий)'),
                     callback_data='campaign_bonus_balance',
                 ),
                 InlineKeyboardButton(
-                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_SUBSCRIPTION', '📱 Пробная подписка'),
+                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_SUBSCRIPTION_INACTIVE', '📱 Пробная подписка (нерабочий)'),
                     callback_data='campaign_bonus_subscription',
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_TARIFF', '🎁 Тариф'), callback_data='campaign_bonus_tariff'
+                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_TARIFF_INACTIVE', '🎁 Тариф (нерабочий)'),
+                    callback_data='campaign_bonus_tariff',
                 ),
                 InlineKeyboardButton(
-                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_NONE', '🔗 Только ссылка'), callback_data='campaign_bonus_none'
+                    text=_t(texts, 'ADMIN_CAMPAIGN_BONUS_NONE', '🔗 Пробный период'), callback_data='campaign_bonus_none'
                 ),
             ],
             [InlineKeyboardButton(text=texts.BACK, callback_data='admin_campaigns')],

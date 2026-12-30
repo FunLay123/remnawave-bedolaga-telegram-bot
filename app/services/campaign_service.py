@@ -22,6 +22,35 @@ from app.services.subscription_service import SubscriptionService
 
 logger = structlog.get_logger(__name__)
 
+CAMPAIGN_TRIAL_MIN_DAYS = 1
+CAMPAIGN_TRIAL_MAX_DAYS = 730
+
+
+def normalize_campaign_trial_days(value) -> int | None:
+    """Вернуть срок рекламного пробника, если он положительный и в диапазоне 1–730."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if CAMPAIGN_TRIAL_MIN_DAYS <= value <= CAMPAIGN_TRIAL_MAX_DAYS:
+        return value
+    return None
+
+
+def is_campaign_trial_campaign(campaign) -> bool:
+    """Новая кампания пробного периода: legacy none без срока и прочие типы не сюда."""
+    return bool(
+        campaign is not None
+        and getattr(campaign, 'bonus_type', None) == 'none'
+        and normalize_campaign_trial_days(getattr(campaign, 'subscription_duration_days', None)) is not None
+    )
+
+
+async def get_registered_campaign_trial_days(db: AsyncSession, user_id: int) -> int | None:
+    """Срок пробного периода, зафиксированный в первой регистрации пользователя."""
+    registration = await get_campaign_registration_by_user(db, user_id)
+    if registration is None or registration.bonus_type != 'none':
+        return None
+    return normalize_campaign_trial_days(registration.subscription_duration_days)
+
 
 def _format_user_log(user: User) -> str:
     """Format user identifier for logging (supports email-only users)."""
@@ -159,6 +188,8 @@ class AdvertisingCampaignService:
         db: AsyncSession,
         user: User,
         campaign: AdvertisingCampaign,
+        *,
+        telegram_campaign_trial: bool = False,
     ) -> CampaignBonusResult:
         # Пользователь мог прийти с протухшими (expired) атрибутами: любой
         # rollback выше по флоу регистрации (реферал, промокод, phantom-merge)
@@ -200,7 +231,12 @@ class AdvertisingCampaignService:
             return await self._apply_subscription_bonus(db, user, campaign)
 
         if campaign.is_none_bonus:
-            return await self._apply_none_bonus(db, user, campaign)
+            return await self._apply_none_bonus(
+                db,
+                user,
+                campaign,
+                telegram_campaign_trial=telegram_campaign_trial,
+            )
 
         if campaign.is_tariff_bonus:
             return await self._apply_tariff_bonus(db, user, campaign)
@@ -386,13 +422,49 @@ class AdvertisingCampaignService:
         db: AsyncSession,
         user: User,
         campaign: AdvertisingCampaign,
+        *,
+        telegram_campaign_trial: bool = False,
     ) -> CampaignBonusResult:
         """Обычная ссылка без награды - только регистрация для отслеживания."""
+        trial_days = None
+
+        if telegram_campaign_trial:
+            trial_days = normalize_campaign_trial_days(campaign.subscription_duration_days)
+            if trial_days is not None:
+                # Сериализуем обе Telegram-ветки одной блокировкой пользователя.
+                await db.execute(select(User).where(User.id == user.id).with_for_update())
+                await db.refresh(user)
+                if getattr(user, 'referred_by_id', None) is not None:
+                    logger.info(
+                        '⏭️ Рекламный пробник пропущен: под блокировкой обнаружен реферер',
+                        user_id=user.id,
+                        campaign_id=campaign.id,
+                    )
+                    return CampaignBonusResult(success=False)
+
+                # Проверяем наличие ЛЮБОЙ первой регистрации до её типа и срока:
+                # иначе первая balance/старая none не находится как пробник и
+                # позволяет записать вторую кампанию.
+                existing = await get_campaign_registration_by_user(db, user.id)
+                if existing is not None:
+                    existing_days = (
+                        normalize_campaign_trial_days(existing.subscription_duration_days)
+                        if existing.bonus_type == 'none'
+                        else None
+                    )
+                    return CampaignBonusResult(
+                        success=True,
+                        bonus_type='none',
+                        subscription_days=existing_days,
+                        is_new_registration=False,
+                    )
+
         _, created = await record_campaign_registration(
             db,
             campaign_id=campaign.id,
             user_id=user.id,
             bonus_type='none',
+            subscription_duration_days=trial_days,
         )
 
         logger.info(
@@ -404,6 +476,7 @@ class AdvertisingCampaignService:
         return CampaignBonusResult(
             success=True,
             bonus_type='none',
+            subscription_days=trial_days,
             is_new_registration=created,
         )
 

@@ -119,6 +119,7 @@ async def test_activate_free_trial_insufficient_funds_redirects_to_topup(
             'app.services.trial_activation_service.get_trial_activation_charge_amount',
             return_value=0,
         ),
+        patch('app.services.campaign_service.get_registered_campaign_trial_days', return_value=None),
         patch(
             'app.handlers.subscription.purchase.get_texts',
             return_value=MagicMock(

@@ -858,6 +858,83 @@ async def test_extend_commit_false_leaves_trial_deactivation_to_caller(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_carry_only_unused_earned_time(monkeypatch):
+    """Заработано 3 дня: 12ч остатка переносим, истёкший — 0, повтор не дублирует."""
+    _enable_days_only(monkeypatch, bonus_days=0)
+    monkeypatch.setattr(settings, 'TRIAL_ADD_REMAINING_DAYS_TO_PAID', False)
+    monkeypatch.setattr(settings, 'TARIFF_SWITCH_RESET_FREE_DAYS', False)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1), _user(2), _tariff()])
+        await db.commit()
+
+        trial = await create_trial_subscription(
+            db, 1, duration_days=6, connected_squads=['squad-1'], tariff_id=1, trial_referral_days=0
+        )
+        trial = await add_reward_days(db, trial, 3)
+        assert trial.trial_referral_seconds == 3 * 86400
+
+        now = datetime.now(UTC)
+        trial.end_date = now + timedelta(hours=12)
+        await db.commit()
+        assert get_trial_carry_over_delta(trial, now) == timedelta(hours=12)
+
+        result = await extend_subscription(db, trial, 30, tariff_id=1, traffic_limit_gb=50)
+        assert result.is_trial is False
+        assert result.trial_referral_seconds is None
+        assert now + timedelta(days=30, hours=12) <= result.end_date <= datetime.now(UTC) + timedelta(days=30, hours=12)
+        previous_end = result.end_date
+
+        repeated = await extend_subscription(db, result, 30, tariff_id=1, traffic_limit_gb=50)
+        assert previous_end + timedelta(days=30) <= repeated.end_date <= previous_end + timedelta(days=30, seconds=5)
+
+        expired = await create_trial_subscription(
+            db, 2, duration_days=6, connected_squads=['squad-1'], tariff_id=1, trial_referral_days=0
+        )
+        expired = await add_reward_days(db, expired, 3)
+        expired.end_date = now - timedelta(hours=1)
+        await db.commit()
+        assert get_trial_carry_over_delta(expired, now) == timedelta()
+
+
+@pytest.mark.asyncio
+async def test_existing_trial_keeps_tracked_days(monkeypatch):
+    """Старый активный триал с учтёнными 3 днями переносит их, даже без реферера."""
+    _enable_days_only(monkeypatch, bonus_days=3)
+    monkeypatch.setattr(settings, 'TRIAL_ADD_REMAINING_DAYS_TO_PAID', False)
+    monkeypatch.setattr(settings, 'TARIFF_SWITCH_RESET_FREE_DAYS', False)
+
+    async with memory_session(monkeypatch, TABLES) as db:
+        db.add_all([_user(1, referred_by=None), _tariff()])
+        await db.commit()
+
+        now = datetime.now(UTC)
+        old = Subscription(
+            id=30,
+            user_id=1,
+            remnawave_short_id='sub30',
+            status=SubscriptionStatus.TRIAL.value,
+            is_trial=True,
+            start_date=now - timedelta(days=2),
+            end_date=now + timedelta(days=5),
+            base_trial_end_date=now + timedelta(days=1),
+            trial_referral_seconds=3 * 86400,
+            traffic_limit_gb=50,
+            device_limit=1,
+            tariff_id=1,
+            connected_squads=['squad-1'],
+        )
+        db.add(old)
+        await db.commit()
+        assert get_trial_carry_over_delta(old, now) == timedelta(days=3)
+
+        result = await extend_subscription(db, old, 30, tariff_id=1, traffic_limit_gb=50)
+        assert result.is_trial is False
+        assert result.trial_referral_seconds is None
+        assert now + timedelta(days=33) <= result.end_date <= datetime.now(UTC) + timedelta(days=33)
+
+
+@pytest.mark.asyncio
 async def test_create_paid_subscription_commit_false_is_atomic(monkeypatch, tmp_path):
     """create_paid_subscription(commit=False) не коммитит деактивацию триала сам."""
     monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)

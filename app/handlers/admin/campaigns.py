@@ -31,6 +31,7 @@ from app.keyboards.admin import (
     get_confirmation_keyboard,
 )
 from app.localization.texts import Texts, get_texts
+from app.services.campaign_service import is_campaign_trial_campaign, normalize_campaign_trial_days
 from app.states import AdminStates
 from app.utils.decorators import admin_required, error_handler
 from app.utils.timezone import format_local_datetime
@@ -39,6 +40,7 @@ from app.utils.timezone import format_local_datetime
 logger = structlog.get_logger(__name__)
 
 _CAMPAIGN_PARAM_REGEX = re.compile(r'^[A-Za-z0-9_-]{3,32}$')
+_RESERVED_CAMPAIGN_PARAMETERS = {'trial'}
 _CAMPAIGNS_PAGE_SIZE = 5
 
 
@@ -64,7 +66,11 @@ def _format_campaign_summary(campaign, texts) -> str:
             tariff_name = campaign.tariff.name
         bonus_info = f'🎁 Тариф: <b>{tariff_name}</b>\n📅 Длительность: <b>{campaign.tariff_duration_days or 0} д.</b>'
     elif campaign.is_none_bonus:
-        bonus_info = '🔗 Только ссылка (без награды)'
+        trial_days = normalize_campaign_trial_days(campaign.subscription_duration_days)
+        if trial_days is not None:
+            bonus_info = f'🔗 Пробный период: <b>{trial_days} д.</b>'
+        else:
+            bonus_info = '🔗 Только ссылка (без награды)'
     else:
         bonus_info = '❓ Неизвестный тип бонуса'
 
@@ -153,7 +159,10 @@ async def show_campaigns_menu(
     callback: types.CallbackQuery,
     db_user: User,
     db: AsyncSession,
+    state: FSMContext | None = None,
 ):
+    if state is not None:
+        await state.clear()
     texts = get_texts(db_user.language)
     overview = await get_campaigns_overview(db)
 
@@ -507,6 +516,10 @@ async def process_edit_campaign_start_parameter(
     new_param = message.text.strip()
     if not _CAMPAIGN_PARAM_REGEX.match(new_param):
         await message.answer('❌ Разрешены только латинские буквы, цифры, символы - и _. Длина 3-32 символа.')
+        return
+
+    if new_param.lower() in _RESERVED_CAMPAIGN_PARAMETERS:
+        await message.answer('❌ Параметр «trial» зарезервирован системой. Введите другой параметр.')
         return
 
     campaign = await get_campaign_by_id(db, campaign_id)
@@ -1189,6 +1202,11 @@ async def confirm_delete_campaign(
         f'Параметр: <code>{html.escape(campaign.start_parameter)}</code>\n\n'
         'Вы уверены, что хотите удалить кампанию?'
     )
+    if is_campaign_trial_campaign(campaign):
+        text += (
+            '\n\n⚠️ При удалении пропадут статистика и неактивированные сроки пробного периода. '
+            'Если кампания больше не нужна, рекомендуем выключить её — уже активированные подписки останутся.'
+        )
 
     await callback.message.edit_text(
         text,
@@ -1273,6 +1291,10 @@ async def process_campaign_start_parameter(
         await message.answer('❌ Разрешены только латинские буквы, цифры, символы - и _. Длина 3-32 символа.')
         return
 
+    if start_param.lower() in _RESERVED_CAMPAIGN_PARAMETERS:
+        await message.answer('❌ Параметр «trial» зарезервирован системой. Введите другой параметр.')
+        return
+
     existing = await get_campaign_by_start_parameter(db, start_param)
     if existing:
         await message.answer('❌ Кампания с таким параметром уже существует. Введите другой параметр.')
@@ -1305,6 +1327,15 @@ async def select_campaign_bonus_type(
         bonus_type = 'none'
     else:
         bonus_type = 'balance'
+
+    data = await state.get_data() or {}
+    if not data.get('campaign_name') or not data.get('campaign_start_parameter'):
+        await state.clear()
+        await callback.answer(
+            '❌ Сессия создания устарела. Начните создание кампании заново.',
+            show_alert=True,
+        )
+        return
 
     await state.update_data(campaign_bonus_type=bonus_type)
 
@@ -1352,25 +1383,12 @@ async def select_campaign_bonus_type(
             reply_markup=types.InlineKeyboardMarkup(inline_keyboard=keyboard),
         )
     elif bonus_type == 'none':
-        # Сразу создаём кампанию без бонуса
-        data = await state.get_data()
-        campaign = await create_campaign(
-            db,
-            name=data['campaign_name'],
-            start_parameter=data['campaign_start_parameter'],
-            bonus_type='none',
-            created_by=db_user.id,
-        )
-        await state.clear()
-
-        deep_link = await _get_bot_deep_link(callback, campaign.start_parameter)
-        texts = get_texts(db_user.language)
-        summary = _format_campaign_summary(campaign, texts)
-        text = f'✅ <b>Кампания создана!</b>\n\n{summary}\n🔗 Ссылка: <code>{deep_link}</code>'
-
+        await state.set_state(AdminStates.creating_campaign_subscription_days)
         await callback.message.edit_text(
-            text,
-            reply_markup=get_campaign_management_keyboard(campaign.id, campaign.is_active, db_user.language),
+            'Введите итоговый срок пробного периода в днях (1–730):',
+            reply_markup=types.InlineKeyboardMarkup(
+                inline_keyboard=[[types.InlineKeyboardButton(text='⬅️ Назад', callback_data='admin_campaigns')]]
+            ),
         )
 
     await callback.answer()
@@ -1435,6 +1453,35 @@ async def process_campaign_subscription_days(
 
     if days <= 0 or days > 730:
         await message.answer('❌ Длительность должна быть от 1 до 730 дней')
+        return
+
+    data = await state.get_data() or {}
+    name = data.get('campaign_name')
+    start_parameter = data.get('campaign_start_parameter')
+    if not name or not start_parameter:
+        await message.answer('❌ Сессия создания устарела. Начните создание кампании заново.')
+        await state.clear()
+        return
+
+    if data.get('campaign_bonus_type') == 'none':
+        campaign = await create_campaign(
+            db,
+            name=name,
+            start_parameter=start_parameter,
+            bonus_type='none',
+            subscription_duration_days=days,
+            created_by=db_user.id,
+        )
+        await state.clear()
+
+        deep_link = await _get_bot_deep_link_from_message(message, campaign.start_parameter)
+        texts = get_texts(db_user.language)
+        summary = _format_campaign_summary(campaign, texts)
+        text = f'✅ <b>Кампания создана!</b>\n\n{summary}\n🔗 Ссылка: <code>{deep_link}</code>'
+        await message.answer(
+            text,
+            reply_markup=get_campaign_management_keyboard(campaign.id, campaign.is_active, db_user.language),
+        )
         return
 
     await state.update_data(campaign_subscription_days=days)

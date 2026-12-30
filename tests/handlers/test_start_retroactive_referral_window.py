@@ -81,6 +81,7 @@ def _patch_start(monkeypatch, *, db_user) -> AsyncMock:
         AsyncMock(return_value=SimpleNamespace(allowed=True, reason=None)),
     )
     monkeypatch.setattr(start, 'get_campaign_by_start_parameter', AsyncMock(return_value=None))
+    monkeypatch.setattr(start, 'get_registered_campaign_trial_days', AsyncMock(return_value=None))
     monkeypatch.setattr(
         start, 'get_user_by_referral_code', AsyncMock(return_value=SimpleNamespace(id=77, telegram_id=77))
     )
@@ -205,6 +206,7 @@ async def _run_existing_user_completion(flow: str, user, monkeypatch) -> None:
     )
     monkeypatch.setattr(start, 'datetime', _Clock)
     monkeypatch.setattr(start, 'get_user_by_telegram_id', AsyncMock(return_value=user))
+    monkeypatch.setattr(start, 'get_registered_campaign_trial_days', AsyncMock(return_value=None))
     monkeypatch.setattr(
         start,
         '_prepare_telegram_completion_access',

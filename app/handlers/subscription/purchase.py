@@ -66,6 +66,7 @@ from app.services.trial_activation_service import (
     charge_trial_activation_if_required,
     get_effective_trial_days,
     is_trial_available_for_user,
+    resolve_bot_trial_days,
     revert_trial_activation,
     rollback_trial_subscription_activation,
 )
@@ -716,7 +717,7 @@ async def show_trial_offer(callback: types.CallbackQuery, db_user: User, db: Asy
 
     # Приглашённый получает бонусные дни поверх базовой длительности (тарифной
     # или глобальной) — в предпросмотре показываем то же, что выдадим.
-    trial_days = get_effective_trial_days(db_user, trial_days)
+    trial_days = await resolve_bot_trial_days(db, db_user, trial_days)
 
     try:
         from app.database.crud.server_squad import get_trial_eligible_server_squads
@@ -1023,10 +1024,7 @@ async def activate_trial(
             trial_squads = [trial_squad_uuid] if trial_squad_uuid else []
 
         base_trial_days = trial_duration or settings.TRIAL_DURATION_DAYS
-        effective_trial_days = get_effective_trial_days(db_user, base_trial_days)
-        # Снимок фактически применённого бонуса в тот же момент, что и срок:
-        # create_trial_subscription не должен пересчитывать его после await.
-        applied_trial_referral_days = max(0, effective_trial_days - max(0, int(base_trial_days)))
+        effective_trial_days = await resolve_bot_trial_days(db, db_user, base_trial_days)
 
         subscription = await create_trial_subscription(
             db,
@@ -1036,7 +1034,7 @@ async def activate_trial(
             traffic_limit_gb=trial_traffic_limit,
             connected_squads=trial_squads,
             tariff_id=tariff_id_for_trial,
-            trial_referral_days=applied_trial_referral_days,
+            trial_referral_days=0,
         )
 
         await db.refresh(db_user)

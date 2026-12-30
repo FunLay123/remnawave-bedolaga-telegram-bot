@@ -55,7 +55,7 @@ async def test_referral_tail_survives_screen_render_failure(monkeypatch):
         patch('app.config.Settings.is_tariffs_mode', return_value=False),
         patch('app.config.Settings.is_devices_selection_enabled', return_value=True),
         # Импортирован в модуль purchase на верхнем уровне — патчим там.
-        patch('app.handlers.subscription.purchase.get_effective_trial_days', return_value=3),
+        patch('app.handlers.subscription.purchase.resolve_bot_trial_days', new=AsyncMock(return_value=3)),
         patch(
             'app.database.crud.server_squad.get_random_trial_squad_uuid',
             new=AsyncMock(return_value='squad-uuid'),

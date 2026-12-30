@@ -792,7 +792,12 @@ async def _activate_trial_from_referral(*, base_mock, bonus_mock=None, bonus_ser
         stack.enter_context(patch('app.config.Settings.is_trial_disabled_for_user', return_value=False))
         stack.enter_context(patch('app.config.Settings.is_tariffs_mode', return_value=False))
         stack.enter_context(patch('app.config.Settings.is_devices_selection_enabled', return_value=True))
-        stack.enter_context(patch('app.handlers.subscription.purchase.get_effective_trial_days', return_value=3))
+        stack.enter_context(
+            patch(
+                'app.handlers.subscription.purchase.resolve_bot_trial_days',
+                new=AsyncMock(return_value=3),
+            )
+        )
         stack.enter_context(
             patch(
                 'app.database.crud.server_squad.get_random_trial_squad_uuid',

@@ -10,6 +10,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,7 +44,11 @@ from app.middlewares.channel_checker import (
     get_pending_payload_from_redis,
 )
 from app.services.admin_notification_service import AdminNotificationService
-from app.services.campaign_service import AdvertisingCampaignService
+from app.services.campaign_service import (
+    AdvertisingCampaignService,
+    get_registered_campaign_trial_days,
+    is_campaign_trial_campaign,
+)
 from app.services.channel_subscription_service import channel_subscription_service
 from app.services.coupon_service import (
     COUPON_DEEP_LINK_PREFIX,
@@ -106,6 +111,98 @@ def _within_retroactive_referral_window(user: User, *, now: datetime | None = No
     from app.utils.referral_window import within_retroactive_referral_window
 
     return within_retroactive_referral_window(user, now=now or datetime.now(UTC))
+
+
+async def _has_registered_campaign_trial(db: AsyncSession, user) -> bool:
+    user_id = getattr(user, 'id', None)
+    if user_id is None:
+        return False
+    return await get_registered_campaign_trial_days(db, user_id) is not None
+
+
+async def _lock_and_refresh_telegram_user(db: AsyncSession, user) -> None:
+    user_id = getattr(user, 'id', None)
+    if user_id is None:
+        return
+    await db.execute(select(User).where(User.id == user_id).with_for_update())
+    await db.refresh(user)
+
+
+async def _resolve_confirmed_referrer(db: AsyncSession, code: str | None, *, telegram_user=None, user=None):
+    if not code:
+        return None
+    referrer = await get_user_by_referral_code(db, code)
+    if referrer is None:
+        return None
+    if user is not None and getattr(referrer, 'id', None) == getattr(user, 'id', None):
+        return None
+    telegram_id = getattr(telegram_user, 'id', None)
+    if telegram_id is not None and getattr(referrer, 'telegram_id', None) == telegram_id:
+        return None
+    if user is not None:
+        user_telegram_id = getattr(user, 'telegram_id', None)
+        if user_telegram_id is not None and getattr(referrer, 'telegram_id', None) == user_telegram_id:
+            return None
+    return referrer
+
+
+async def _resolve_registration_referrer_id(db: AsyncSession, existing_user, data: dict) -> int | None:
+    referrer_id = data.get('referrer_id')
+    campaign_trial_registered = False
+    if existing_user:
+        try:
+            await _lock_and_refresh_telegram_user(db, existing_user)
+        except Exception as error:
+            campaign_trial_registered = True
+            logger.warning(
+                'Не удалось заблокировать пользователя перед завершением регистрации',
+                telegram_id=getattr(existing_user, 'telegram_id', None),
+                error=error,
+            )
+        else:
+            try:
+                campaign_trial_registered = await _has_registered_campaign_trial(db, existing_user)
+            except Exception as error:
+                campaign_trial_registered = True
+                logger.warning(
+                    'Ошибка проверки рекламного пробного срока при завершении регистрации',
+                    telegram_id=getattr(existing_user, 'telegram_id', None),
+                    error=error,
+                )
+    if campaign_trial_registered:
+        if referrer_id is not None or data.get('referral_code'):
+            logger.info(
+                '⏭️ COMPLETE: поздняя реферальная привязка закрыта — уже есть рекламный пробный срок',
+                telegram_id=getattr(existing_user, 'telegram_id', None),
+            )
+        return None
+    if not referrer_id and data.get('referral_code'):
+        referrer = await get_user_by_referral_code(db, data['referral_code'])
+        if referrer:
+            referrer_id = referrer.id
+    return referrer_id
+
+
+async def _state_confirmed_referral_source(db: AsyncSession, state_data: dict | None, *, telegram_user=None, user=None) -> bool:
+    if not state_data:
+        return False
+    if user is not None and getattr(user, 'referred_by_id', None):
+        return True
+    referrer_id = state_data.get('referrer_id')
+    if referrer_id:
+        if user is not None and referrer_id == getattr(user, 'id', None):
+            return False
+        return True
+    code = state_data.get('referral_code')
+    if code:
+        referrer = await _resolve_confirmed_referrer(
+            db,
+            code,
+            telegram_user=telegram_user,
+            user=user,
+        )
+        return referrer is not None
+    return False
 
 
 def _registration_invite_payload(data: dict[str, Any], start_parameter: str | None = None) -> str | None:
@@ -607,6 +704,8 @@ async def _activate_pending_trial(
             return
         if settings.is_trial_disabled_for_user(getattr(user, 'auth_type', None)):
             return
+        if getattr(user, 'restriction_subscription', False):
+            return
         if settings.is_trial_paid_activation_enabled():
             return
         if user.is_trial_already_used():
@@ -638,14 +737,12 @@ async def _activate_pending_trial(
             trial_squads = [trial_squad_uuid] if trial_squad_uuid else []
 
         from app.services.trial_activation_service import (
-            get_applied_trial_referral_bonus_days,
-            get_effective_trial_days_from_db,
+            get_trial_base_days_from_db,
+            resolve_bot_trial_days,
         )
 
-        effective_trial_days = await get_effective_trial_days_from_db(db, user, trial_tariff)
-        # Снимок в тот же момент, что и срок: create_trial_subscription больше
-        # не пересчитывает бонус после await.
-        applied_trial_referral_days = get_applied_trial_referral_bonus_days(user)
+        base_trial_days = await get_trial_base_days_from_db(db, trial_tariff)
+        effective_trial_days = await resolve_bot_trial_days(db, user, base_trial_days)
 
         subscription = await create_trial_subscription(
             db=db,
@@ -655,7 +752,7 @@ async def _activate_pending_trial(
             device_limit=trial_device_limit,
             connected_squads=trial_squads or None,
             tariff_id=tariff_id_for_trial,
-            trial_referral_days=applied_trial_referral_days,
+            trial_referral_days=0,
         )
         logger.info('Триал активирован по диплинку rich-меню', user_id=user.id, subscription_id=subscription.id)
 
@@ -922,6 +1019,7 @@ async def _apply_campaign_bonus_if_needed(
     texts,
     *,
     bot=None,
+    skip_campaign_trial: bool = False,
 ):
     campaign_id = state_data.get('campaign_id') if state_data else None
     if not campaign_id:
@@ -931,8 +1029,73 @@ async def _apply_campaign_bonus_if_needed(
     if not campaign or not campaign.is_active:
         return None
 
+    trial_campaign = is_campaign_trial_campaign(campaign)
+    if trial_campaign and skip_campaign_trial:
+        logger.info(
+            '⏭️ Рекламный пробник пропущен: восстановление удалённого аккаунта',
+            campaign_id=campaign.id,
+            user_id=getattr(user, 'id', None),
+        )
+        return None
+    if trial_campaign:
+        try:
+            await _lock_and_refresh_telegram_user(db, user)
+        except Exception as error:
+            logger.warning(
+                'Не удалось заблокировать пользователя перед рекламным пробником',
+                campaign_id=campaign.id,
+                user_id=getattr(user, 'id', None),
+                error=error,
+            )
+            return None
+        if getattr(user, 'referred_by_id', None):
+            logger.info(
+                '⏭️ Рекламный пробник пропущен: пользователь уже привязан к рефереру',
+                campaign_id=campaign.id,
+                user_id=getattr(user, 'id', None),
+            )
+            return None
+        try:
+            has_referral_source = await _state_confirmed_referral_source(
+                db,
+                state_data,
+                user=user,
+            )
+        except Exception as error:
+            logger.warning(
+                'Ошибка проверки реферального источника перед рекламным пробником',
+                campaign_id=campaign.id,
+                user_id=getattr(user, 'id', None),
+                error=error,
+            )
+            return None
+        if has_referral_source:
+            logger.info(
+                '⏭️ Рекламный пробник пропущен: первый источник — реферал',
+                campaign_id=campaign.id,
+                user_id=getattr(user, 'id', None),
+            )
+            return None
+        try:
+            existing_days = await get_registered_campaign_trial_days(db, user.id)
+        except Exception as error:
+            logger.warning(
+                'Ошибка проверки регистрации перед рекламным пробником',
+                campaign_id=campaign.id,
+                user_id=getattr(user, 'id', None),
+                error=error,
+            )
+            return None
+        if existing_days is not None:
+            return None
+
     service = AdvertisingCampaignService()
-    result = await service.apply_campaign_bonus(db, user, campaign)
+    result = await service.apply_campaign_bonus(
+        db,
+        user,
+        campaign,
+        telegram_campaign_trial=trial_campaign,
+    )
     if not result.success:
         return None
 
@@ -1446,6 +1609,25 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
                 campaign=campaign_part,
             )
 
+    existing_campaign_id = data.get('campaign_id')
+    existing_campaign_trial = bool(data.get('campaign_trial'))
+    existing_campaign_check_failed = False
+    if existing_campaign_id and not existing_campaign_trial:
+        try:
+            existing_campaign = await get_campaign_by_id(db, existing_campaign_id)
+        except Exception as error:
+            existing_campaign_check_failed = True
+            logger.warning(
+                'Ошибка определения сохранённой кампании — конкурирующая привязка пропущена',
+                campaign_id=existing_campaign_id,
+                error=error,
+            )
+        else:
+            existing_campaign_trial = is_campaign_trial_campaign(existing_campaign)
+            if existing_campaign_trial:
+                data['campaign_trial'] = True
+                await state.update_data(campaign_trial=True)
+
     if start_parameter:
         campaign = await get_campaign_by_start_parameter(
             db,
@@ -1453,57 +1635,217 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
             only_active=True,
         )
 
-        if campaign:
-            logger.info(
-                '📣 Найдена рекламная кампания',
+        skip_referral_param = False
+        if campaign and existing_campaign_check_failed:
+            logger.warning(
+                '⏭️ START: новая привязка пропущена — не удалось определить сохранённую кампанию',
                 campaign_id=campaign.id,
-                start_parameter=campaign.start_parameter,
+                existing_campaign_id=existing_campaign_id,
             )
-            await state.update_data(campaign_id=campaign.id)
-            # Persist campaign to Redis immediately so it survives if user opens
-            # miniapp/cabinet (via Telegram menu button) before completing the
-            # bot registration flow. Mirrors the pending_referral mechanism.
-            # Only for new users — existing users already had attribution applied.
-            if not db_user:
-                try:
-                    await save_pending_campaign(
-                        message.from_user.id,
-                        campaign.start_parameter,
-                        campaign.id,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        'Failed to persist pending campaign',
-                        campaign_id=campaign.id,
-                        error=exc,
-                    )
-            if campaign.partner_user_id:
-                await state.update_data(referrer_id=campaign.partner_user_id)
+            campaign = None
+            skip_referral_param = True
+
+        if campaign:
+            trial_campaign = is_campaign_trial_campaign(campaign)
+            existing_referral_source = False
+            campaign_source_check_failed = False
+            user_trial_registered = False
+            if trial_campaign:
+                if db_user and getattr(db_user, 'referred_by_id', None):
+                    existing_referral_source = True
+                else:
+                    try:
+                        existing_referral_source = await _state_confirmed_referral_source(
+                            db,
+                            data,
+                            telegram_user=message.from_user,
+                            user=db_user,
+                        )
+                    except Exception as error:
+                        campaign_source_check_failed = True
+                        logger.warning(
+                            'Ошибка проверки реферального источника при входе по кампании',
+                            campaign_id=campaign.id,
+                            error=error,
+                        )
+                if not campaign_source_check_failed and not existing_referral_source and db_user:
+                    try:
+                        user_trial_registered = await _has_registered_campaign_trial(db, db_user)
+                    except Exception as error:
+                        campaign_source_check_failed = True
+                        logger.warning(
+                            'Ошибка проверки рекламного пробного срока при входе по кампании',
+                            campaign_id=campaign.id,
+                            user_id=getattr(db_user, 'id', None),
+                            error=error,
+                        )
+
+            if trial_campaign and (
+                existing_referral_source
+                or campaign_source_check_failed
+                or user_trial_registered
+                or (existing_campaign_id and existing_campaign_id != campaign.id)
+            ):
                 logger.info(
-                    '👤 Кампания привязана к партнёру, реферер будет установлен',
+                    '⏭️ START: рекламная ссылка пропущена — первый источник уже закреплён',
                     campaign_id=campaign.id,
-                    campaign_name=campaign.name,
-                    partner_user_id=campaign.partner_user_id,
+                    existing_campaign_id=existing_campaign_id,
+                    has_referral_source=existing_referral_source,
+                    source_check_failed=campaign_source_check_failed,
                 )
+                campaign = None
+            elif existing_campaign_trial and existing_campaign_id and existing_campaign_id != campaign.id:
+                logger.info(
+                    '⏭️ START: вторая рекламная ссылка не заменяет первый источник',
+                    campaign_id=campaign.id,
+                    existing_campaign_id=existing_campaign_id,
+                )
+                campaign = None
             else:
-                logger.debug(
-                    'Кампания без партнёра, реферер не устанавливается',
+                logger.info(
+                    '📣 Найдена рекламная кампания',
                     campaign_id=campaign.id,
-                    campaign_name=campaign.name,
+                    start_parameter=campaign.start_parameter,
                 )
-        else:
+                await state.update_data(campaign_id=campaign.id)
+                data['campaign_id'] = campaign.id
+                if trial_campaign:
+                    await state.update_data(campaign_trial=True)
+                    data['campaign_trial'] = True
+                # Persist campaign to Redis immediately so it survives if user opens
+                # miniapp/cabinet (via Telegram menu button) before completing the
+                # bot registration flow. Mirrors the pending_referral mechanism.
+                # Only for new users — existing users already had attribution applied.
+                if not db_user:
+                    try:
+                        await save_pending_campaign(
+                            message.from_user.id,
+                            campaign.start_parameter,
+                            campaign.id,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            'Failed to persist pending campaign',
+                            campaign_id=campaign.id,
+                            error=exc,
+                        )
+                if campaign.partner_user_id and not trial_campaign:
+                    await state.update_data(referrer_id=campaign.partner_user_id)
+                    logger.info(
+                        '👤 Кампания привязана к партнёру, реферер будет установлен',
+                        campaign_id=campaign.id,
+                        campaign_name=campaign.name,
+                        partner_user_id=campaign.partner_user_id,
+                    )
+                else:
+                    logger.debug(
+                        'Кампания без партнёра, реферер не устанавливается',
+                        campaign_id=campaign.id,
+                        campaign_name=campaign.name,
+                    )
+        elif not skip_referral_param:
             referral_code = start_parameter
             logger.info('🔎 Найден реферальный код', referral_code=referral_code)
+
+    if referral_code and existing_campaign_check_failed:
+        logger.warning(
+            '⏭️ START: реферальная ссылка пропущена — не удалось определить сохранённую кампанию',
+            referral_code=referral_code,
+            existing_campaign_id=existing_campaign_id,
+        )
+        referral_code = None
+
+    if referral_code and (data.get('referral_code') or data.get('referrer_id')):
+        preserved_check_failed = False
+        try:
+            preserved_source = await _state_confirmed_referral_source(
+                db,
+                data,
+                telegram_user=message.from_user,
+                user=db_user,
+            )
+        except Exception as error:
+            preserved_source = True
+            preserved_check_failed = True
+            logger.warning(
+                'Ошибка проверки ранее сохранённого реферального источника',
+                error=error,
+            )
+        if preserved_source:
+            same_source = False
+            if not preserved_check_failed:
+                if data.get('referral_code') == referral_code:
+                    same_source = True
+                elif data.get('referrer_id'):
+                    try:
+                        candidate = await _resolve_confirmed_referrer(
+                            db,
+                            referral_code,
+                            telegram_user=message.from_user,
+                            user=db_user,
+                        )
+                    except Exception as error:
+                        candidate = None
+                        logger.warning(
+                            'Ошибка проверки повторного реферального параметра',
+                            error=error,
+                        )
+                    same_source = candidate is not None and getattr(candidate, 'id', None) == data.get(
+                        'referrer_id'
+                    )
+            if same_source:
+                logger.info(
+                    '🔁 START: повторная обработка того же реферера разрешена',
+                    referral_code=referral_code,
+                    preserved_referrer_id=data.get('referrer_id'),
+                )
+            else:
+                logger.info(
+                    '⏭️ START: новый параметр не перезаписывает ранее подтверждённый источник',
+                    new_parameter=referral_code,
+                    preserved_code=data.get('referral_code'),
+                    preserved_referrer_id=data.get('referrer_id'),
+                )
+                referral_code = None
+
+    if referral_code:
+        existing_campaign_trial = existing_campaign_trial or bool(data.get('campaign_trial'))
+        user_trial_registered = False
+        referral_check_failed = False
+        if db_user and not existing_campaign_trial:
+            try:
+                user_trial_registered = await _has_registered_campaign_trial(db, db_user)
+            except Exception as error:
+                referral_check_failed = True
+                logger.warning(
+                    'Ошибка проверки рекламного пробного срока перед реферальной ссылкой',
+                    user_id=getattr(db_user, 'id', None),
+                    error=error,
+                )
+        if existing_campaign_trial or user_trial_registered or referral_check_failed:
+            logger.info(
+                '⏭️ START: реферальная ссылка пропущена — первый источник уже закреплён',
+                referral_code=referral_code,
+                existing_campaign_trial=existing_campaign_trial,
+                user_trial_registered=user_trial_registered,
+                referral_check_failed=referral_check_failed,
+            )
+            referral_code = None
 
     if referral_code:
         await state.update_data(referral_code=referral_code)
         try:
-            referrer = await get_user_by_referral_code(db, referral_code)
+            referrer = await _resolve_confirmed_referrer(
+                db,
+                referral_code,
+                telegram_user=message.from_user,
+                user=db_user,
+            )
         except Exception as exc:
             logger.warning('Failed to resolve referral code at /start', referral_code=referral_code, error=exc)
             referrer = None
 
-        if referrer and referrer.telegram_id != message.from_user.id:
+        if referrer:
             if not db_user:
                 # New user — save to Redis so the cabinet/miniapp
                 # auth route can pick it up if the user opens the
@@ -1532,20 +1874,46 @@ async def cmd_start(message: types.Message, state: FSMContext, db: AsyncSession,
                 from app.services.referral_service import attach_referrer_if_missing
 
                 try:
-                    await attach_referrer_if_missing(
-                        db,
-                        db_user,
-                        referral_code=referral_code,
-                        bot=message.bot,
-                        source='bot_start_retroactive',
-                    )
+                    await _lock_and_refresh_telegram_user(db, db_user)
                 except Exception as exc:
                     logger.warning(
-                        'Failed to retroactively attach referrer at /start',
+                        'Failed to lock user before retroactive referral attach',
                         referral_code=referral_code,
-                        user_id=db_user.id,
+                        user_id=getattr(db_user, 'id', None),
                         error=exc,
                     )
+                else:
+                    skip_attachment = db_user.referred_by_id is not None
+                    if not skip_attachment:
+                        try:
+                            trial_days = await get_registered_campaign_trial_days(db, db_user.id)
+                        except Exception as exc:
+                            skip_attachment = True
+                            logger.warning(
+                                'Failed to check campaign trial registration before referral attach',
+                                referral_code=referral_code,
+                                user_id=getattr(db_user, 'id', None),
+                                error=exc,
+                            )
+                        else:
+                            skip_attachment = trial_days is not None
+
+                    if not skip_attachment:
+                        try:
+                            await attach_referrer_if_missing(
+                                db,
+                                db_user,
+                                referral_code=referral_code,
+                                bot=message.bot,
+                                source='bot_start_retroactive',
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                'Failed to retroactively attach referrer at /start',
+                                referral_code=referral_code,
+                                user_id=db_user.id,
+                                error=exc,
+                            )
 
     user = db_user or await get_user_by_telegram_id(db, message.from_user.id)
 
@@ -2488,11 +2856,11 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
         await _answer_registration_denial(callback.message.answer, texts, access_decision)
         return
 
-    referrer_id = data.get('referrer_id')
-    if not referrer_id and data.get('referral_code'):
-        referrer = await get_user_by_referral_code(db, data['referral_code'])
-        if referrer:
-            referrer_id = referrer.id
+    was_deleted = bool(existing_user and existing_user.status == UserStatus.DELETED.value)
+    referrer_id = await _resolve_registration_referrer_id(db, existing_user, data)
+    is_deleted_restore = was_deleted or bool(
+        existing_user and existing_user.status == UserStatus.DELETED.value
+    )
 
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=callback.from_user.id)
@@ -2637,7 +3005,9 @@ async def complete_registration_from_callback(callback: types.CallbackQuery, sta
         except Exception as e:
             logger.error('Ошибка при обработке реферальной регистрации', error=e)
 
-    campaign_message = await _apply_campaign_bonus_if_needed(db, user, data, texts, bot=callback.bot)
+    campaign_message = await _apply_campaign_bonus_if_needed(
+        db, user, data, texts, bot=callback.bot, skip_campaign_trial=is_deleted_restore
+    )
 
     try:
         await db.refresh(user)
@@ -2863,11 +3233,11 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
         await _answer_registration_denial(message.answer, texts, access_decision)
         return
 
-    referrer_id = data.get('referrer_id')
-    if not referrer_id and data.get('referral_code'):
-        referrer = await get_user_by_referral_code(db, data['referral_code'])
-        if referrer:
-            referrer_id = referrer.id
+    was_deleted = bool(existing_user and existing_user.status == UserStatus.DELETED.value)
+    referrer_id = await _resolve_registration_referrer_id(db, existing_user, data)
+    is_deleted_restore = was_deleted or bool(
+        existing_user and existing_user.status == UserStatus.DELETED.value
+    )
 
     if existing_user and existing_user.status == UserStatus.DELETED.value:
         logger.info('🔄 Восстанавливаем удаленного пользователя', from_user_id=message.from_user.id)
@@ -3042,7 +3412,9 @@ async def complete_registration(message: types.Message, state: FSMContext, db: A
         except Exception as e:
             logger.error('❌ Ошибка при активации промокода', promocode_to_activate=promocode_to_activate, error=e)
 
-    campaign_message = await _apply_campaign_bonus_if_needed(db, user, data, texts, bot=message.bot)
+    campaign_message = await _apply_campaign_bonus_if_needed(
+        db, user, data, texts, bot=message.bot, skip_campaign_trial=is_deleted_restore
+    )
 
     try:
         await db.refresh(user)
@@ -3323,28 +3695,38 @@ async def required_sub_channel_check(
                 )
 
                 if campaign:
-                    state_data['campaign_id'] = campaign.id
-                    if campaign.partner_user_id:
-                        state_data['referrer_id'] = campaign.partner_user_id
-                    logger.info(
-                        '📣 CHANNEL CHECK: Кампания восстановлена из payload',
-                        campaign_id=campaign.id,
-                        partner_user_id=campaign.partner_user_id,
-                    )
-                    # Mirror save in Redis so cabinet WebApp auth can pick it up
-                    # if user opens miniapp before completing registration.
-                    try:
-                        await save_pending_campaign(
-                            query.from_user.id,
-                            campaign.start_parameter,
-                            campaign.id,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            'Failed to persist pending campaign after channel check',
+                    trial_campaign = is_campaign_trial_campaign(campaign)
+                    if trial_campaign and state_data.get('referrer_id'):
+                        logger.info(
+                            '⏭️ CHANNEL CHECK: новая пробная кампания уступает уже привязанному рефереру',
                             campaign_id=campaign.id,
-                            error=exc,
+                            referrer_id=state_data.get('referrer_id'),
                         )
+                    else:
+                        state_data['campaign_id'] = campaign.id
+                        if trial_campaign:
+                            state_data['campaign_trial'] = True
+                        elif campaign.partner_user_id:
+                            state_data['referrer_id'] = campaign.partner_user_id
+                        logger.info(
+                            '📣 CHANNEL CHECK: Кампания восстановлена из payload',
+                            campaign_id=campaign.id,
+                            partner_user_id=campaign.partner_user_id,
+                        )
+                        # Mirror save in Redis so cabinet WebApp auth can pick it up
+                        # if user opens miniapp before completing registration.
+                        try:
+                            await save_pending_campaign(
+                                query.from_user.id,
+                                campaign.start_parameter,
+                                campaign.id,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                'Failed to persist pending campaign after channel check',
+                                campaign_id=campaign.id,
+                                error=exc,
+                            )
                 else:
                     state_data['referral_code'] = pending_start_payload
                     logger.info(

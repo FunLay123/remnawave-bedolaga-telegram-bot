@@ -88,17 +88,11 @@ def get_base_trial_duration_days(user: User, total_days: int) -> int:
     return max(0, total - _applied_referral_trial_bonus(user))
 
 
-async def get_effective_trial_days_from_db(
+async def get_trial_base_days_from_db(
     db: AsyncSession,
-    user: User,
     trial_tariff: object | None = None,
 ) -> int:
-    """Эффективный срок триала с базой из триального тарифа, если он задан.
-
-    Единый резолвер для точек, где тарифный ``trial_duration_days`` иначе
-    терялся бы: предпросмотр мини-аппа и диплинк-триал должны показывать и
-    выдавать тот же срок, что и остальные входы.
-    """
+    """Базовый срок триала из тарифа или настроек, без реферальной надбавки."""
     base_days = settings.TRIAL_DURATION_DAYS
     if settings.is_tariffs_mode():
         if trial_tariff is None:
@@ -111,7 +105,35 @@ async def get_effective_trial_days_from_db(
                     trial_tariff = await get_tariff_by_id(db, trial_tariff_id)
         if trial_tariff is not None:
             base_days = getattr(trial_tariff, 'trial_duration_days', None) or base_days
+    return base_days
+
+
+async def get_effective_trial_days_from_db(
+    db: AsyncSession,
+    user: User,
+    trial_tariff: object | None = None,
+) -> int:
+    """Эффективный срок триала с базой из триального тарифа, если он задан.
+
+    Единый резолвер для точек, где тарифный ``trial_duration_days`` иначе
+    терялся бы: предпросмотр мини-аппа и диплинк-триал должны показывать и
+    выдавать тот же срок, что и остальные входы.
+    """
+    base_days = await get_trial_base_days_from_db(db, trial_tariff)
     return get_effective_trial_days(user, base_days)
+
+
+async def resolve_bot_trial_days(db: AsyncSession, user: User, base_days: int) -> int:
+    """Полный срок бесплатного Telegram-триала: кампания важнее реферального бонуса."""
+    base = max(0, int(base_days or 0))
+    if base <= 0:
+        return 0
+    from app.services.campaign_service import get_registered_campaign_trial_days
+
+    campaign_days = await get_registered_campaign_trial_days(db, getattr(user, 'id', None))
+    if campaign_days is not None:
+        return campaign_days
+    return get_effective_trial_days(user, base)
 
 
 def get_trial_activation_charge_amount() -> int:
