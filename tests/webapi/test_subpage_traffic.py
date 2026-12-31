@@ -14,7 +14,7 @@ from app.config import settings
 from app.database.database import engine
 from app.database.models import Subscription, SubscriptionPremiumTraffic
 from app.utils.premium_traffic import BYTES_IN_GB as GB
-from app.webapi.app import create_web_api_app
+from app.webserver import unified_app
 from app.webapi.dependencies import get_db_session
 
 
@@ -24,10 +24,36 @@ AUTH = {'Authorization': f'Bearer {TOKEN}'}
 BODY = {'shortUuid': 'example_123'}
 
 
-@pytest.fixture
-def api(monkeypatch):
+@pytest.mark.parametrize('admin', [False, True])
+@pytest.mark.parametrize('traffic', [False, True])
+def test_traffic_and_admin_are_independent(monkeypatch, admin, traffic):
+    monkeypatch.setattr(settings, 'WEB_API_ENABLED', admin)
+    monkeypatch.setattr(settings, 'SUBPAGE_TRAFFIC_ENABLED', traffic)
     monkeypatch.setattr(settings, 'SUBPAGE_TRAFFIC_TOKEN', TOKEN)
-    app = create_web_api_app()
+    app = unified_app._create_base_app()
+    with TestClient(app) as client:
+        assert client.post(PATH, json=BODY).status_code == (401 if traffic else 404)
+        assert client.get('/users').status_code == (401 if admin else 404)
+
+
+def test_traffic_only_has_no_other_services(monkeypatch):
+    monkeypatch.setattr(settings, 'WEB_API_ENABLED', False)
+    monkeypatch.setattr(settings, 'SUBPAGE_TRAFFIC_ENABLED', True)
+    monkeypatch.setattr(settings, 'SUBPAGE_TRAFFIC_TOKEN', TOKEN)
+    app = unified_app.create_subpage_app()
+    with TestClient(app) as client:
+        for path in ['/users', '/settings', '/docs', '/openapi.json', '/health/unified']:
+            assert client.get(path).status_code == 404
+        assert client.get('/health').status_code == 200
+        assert client.post(PATH, json=BODY).status_code == 401
+
+
+@pytest.fixture(params=['standalone', 'shared', 'admin'])
+def api(monkeypatch, request):
+    monkeypatch.setattr(settings, 'WEB_API_ENABLED', request.param == 'admin')
+    monkeypatch.setattr(settings, 'SUBPAGE_TRAFFIC_ENABLED', True)
+    monkeypatch.setattr(settings, 'SUBPAGE_TRAFFIC_TOKEN', TOKEN)
+    app = unified_app.create_subpage_app() if request.param == 'standalone' else unified_app._create_base_app()
     db = AsyncMock()
     app.dependency_overrides[get_db_session] = lambda: db
     with TestClient(app) as client:

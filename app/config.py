@@ -1632,6 +1632,7 @@ class Settings(BaseSettings):
     BOT_RUN_MODE: str = 'polling'
 
     WEB_API_ENABLED: bool = False
+    SUBPAGE_TRAFFIC_ENABLED: bool = False
     SUBPAGE_TRAFFIC_TOKEN: str | None = None
     WEB_API_HOST: str = '0.0.0.0'
     WEB_API_PORT: int = 8080

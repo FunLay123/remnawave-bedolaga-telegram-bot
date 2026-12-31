@@ -53,7 +53,7 @@ from app.utils.payment_logger import configure_payment_logger
 from app.utils.startup_timeline import StartupTimeline
 from app.utils.task_lifecycle import finished_task_outcome, should_restart_task
 from app.webapi.server import WebAPIServer
-from app.webserver.unified_app import create_unified_app
+from app.webserver.unified_app import create_subpage_app, create_unified_app
 
 
 # Уведомление об остановке не должно съесть время остального завершения.
@@ -634,7 +634,7 @@ async def main():
             '🌐',
             success_message='Веб-сервер запущен',
         ) as stage:
-            should_start_web_app = (
+            needs_unified_app = (
                 settings.is_web_api_enabled()
                 or telegram_webhook_enabled
                 or payment_webhooks_enabled
@@ -643,13 +643,16 @@ async def main():
                 or settings.is_remnawave_webhook_enabled()
             )
 
-            if should_start_web_app:
-                web_app = create_unified_app(
-                    bot,
-                    dp,
-                    payment_service,
-                    enable_telegram_webhook=telegram_webhook_enabled,
-                )
+            if needs_unified_app or settings.SUBPAGE_TRAFFIC_ENABLED:
+                if needs_unified_app:
+                    web_app = create_unified_app(
+                        bot,
+                        dp,
+                        payment_service,
+                        enable_telegram_webhook=telegram_webhook_enabled,
+                    )
+                else:
+                    web_app = create_subpage_app()
 
                 web_api_server = WebAPIServer(app=web_app)
                 await web_api_server.start()
@@ -660,6 +663,11 @@ async def main():
                 features: list[str] = []
                 if settings.is_web_api_enabled():
                     features.append('админка')
+                if settings.SUBPAGE_TRAFFIC_ENABLED:
+                    if len((settings.SUBPAGE_TRAFFIC_TOKEN or '').strip()) >= 32:
+                        features.append('трафик страницы подписки')
+                    else:
+                        logger.warning('Счётчик недоступен: SUBPAGE_TRAFFIC_TOKEN должен содержать минимум 32 символа')
                 if payment_webhooks_enabled:
                     features.append('платежные webhook-и')
                 if telegram_webhook_enabled:

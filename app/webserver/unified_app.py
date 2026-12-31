@@ -42,6 +42,25 @@ def _attach_docs_alias(app: FastAPI, docs_url: str | None) -> None:
         return RedirectResponse(url=target_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
 
 
+def _include_subpage_traffic(app: FastAPI) -> None:
+    if settings.SUBPAGE_TRAFFIC_ENABLED:
+        from app.webapi.routes.subpage_traffic import router
+
+        app.include_router(router)
+
+
+def create_subpage_app() -> FastAPI:
+    """Keep unrelated routes and static mounts off a traffic-only listener."""
+    app = FastAPI(openapi_url=None)
+    _include_subpage_traffic(app)
+
+    @app.get('/health')
+    async def health() -> dict[str, str]:
+        return {'status': 'ok'}
+
+    return app
+
+
 def _create_base_app(lifespan: Any = None) -> FastAPI:
     docs_config = settings.get_web_api_docs_config()
 
@@ -95,6 +114,7 @@ def _create_base_app(lifespan: Any = None) -> FastAPI:
             else:
                 app.include_router(apple_iap_only_router)
 
+    _include_subpage_traffic(app)
     _attach_docs_alias(app, app.docs_url)
     return app
 
