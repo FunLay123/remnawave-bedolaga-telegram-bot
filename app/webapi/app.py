@@ -33,6 +33,7 @@ from .routes import (
     remnawave,
     servers,
     stats,
+    subpage_traffic,
     subscription_events,
     subscriptions,
     tickets,
@@ -222,6 +223,7 @@ def create_web_api_app(lifespan: Any = None) -> FastAPI:
     app.add_middleware(RequestPathContextMiddleware)
 
     app.include_router(health.router)
+    app.include_router(subpage_traffic.router)
     app.include_router(stats.router, prefix='/stats', tags=['stats'])
     app.include_router(config.router, prefix='/settings', tags=['settings'])
     app.include_router(users.router, prefix='/users', tags=['users'])

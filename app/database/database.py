@@ -84,7 +84,9 @@ _sqlite_connect_args = {
 engine = create_async_engine(
     DATABASE_URL,
     poolclass=poolclass,
-    echo='debug' if settings.DEBUG else False,
+    # Keep statement diagnostics without dumping subscription keys or result rows.
+    echo=bool(settings.DEBUG),
+    hide_parameters=True,
     future=True,
     # Кеш скомпилированных запросов (правильное размещение)
     query_cache_size=500,
@@ -264,6 +266,7 @@ class DatabaseManager:
                     pool_pre_ping=True,
                     pool_recycle=3600,
                     echo=False,
+                    hide_parameters=True,
                 )
                 # Создаём sessionmaker один раз (не при каждом вызове)
                 self._read_replica_session_factory = async_sessionmaker(

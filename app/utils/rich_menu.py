@@ -358,37 +358,21 @@ async def premium_squad_lines(subscription, tariff, texts, db: AsyncSession) -> 
     а подключённый без отдельного лимита живёт по общему трафику и своей строки
     не заслуживает.
     """
-    from app.database.crud.premium_traffic import get_states_for_subscription
-    from app.database.crud.server_squad import get_squad_display_names
-    from app.utils.premium_traffic import BYTES_IN_GB, get_premium_squads_for_tariff, has_effective_premium_unlimited
-
-    configs = get_premium_squads_for_tariff(tariff)
-    if not configs:
-        return []
-
-    connected = set(getattr(subscription, 'connected_squads', None) or [])
-    uuids = [squad_uuid for squad_uuid in configs if squad_uuid in connected]
-    if not uuids:
-        return []
-
-    states = {state.squad_uuid: state for state in await get_states_for_subscription(db, subscription.id)}
-    names = await get_squad_display_names(db, uuids)
+    from app.utils.premium_traffic import BYTES_IN_GB, premium_traffic_rows
 
     # Значок белых списков (сквада) — в начале шаблона; можно заменить на <tg-emoji emoji-id="…">💠</tg-emoji>.
     template = '<tg-emoji emoji-id="5116444615301399317">💠</tg-emoji> {name}: {traffic}'
 
     lines: list[str] = []
-    for squad_uuid in sorted(uuids, key=lambda item: (configs[item].sort_order, item)):
-        config = configs[squad_uuid]
-        state = states.get(squad_uuid)
-        # Докупленное входит в потолок, поэтому показываем сумму, а не лимит тарифа.
-        total_gb = (state.total_limit_bytes / BYTES_IN_GB) if state else float(config.limit_gb)
-        used_gb = ((state.used_bytes or 0) / BYTES_IN_GB) if state else 0.0
+    for row in await premium_traffic_rows(subscription, tariff, db):
+        used_gb = row.used_bytes / BYTES_IN_GB
         limit = (
-            '♾️' if has_effective_premium_unlimited(state) else texts.format_traffic(round(total_gb, 2), is_limit=True)
+            '♾️'
+            if row.limit_bytes is None
+            else texts.format_traffic(round(row.limit_bytes / BYTES_IN_GB, 2), is_limit=True)
         )
         usage = f'{texts.format_traffic(round(used_gb, 2), is_limit=False)} / {limit}'
-        name = config.name or names.get(squad_uuid) or squad_uuid
+        name = row.name or row.squad_uuid
         lines.append(_rich_text(template).replace('{name}', html.escape(name)).replace('{traffic}', html.escape(usage)))
     return lines
 

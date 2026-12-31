@@ -184,6 +184,45 @@ def get_premium_squads_for_tariff(tariff: Any) -> dict[str, PremiumSquadConfig]:
     return parse_premium_squads(getattr(tariff, 'server_traffic_limits', None))
 
 
+@dataclass(frozen=True)
+class PremiumTrafficRow:
+    squad_uuid: str
+    name: str | None
+    used_bytes: int
+    limit_bytes: int | None
+
+
+async def premium_traffic_rows(subscription: Any, tariff: Any, db: AsyncSession) -> list[PremiumTrafficRow]:
+    """Последний замер для меню бота и страницы подписки. None означает действующий безлимит."""
+    from app.database.crud.premium_traffic import get_states_for_subscription
+    from app.database.crud.server_squad import get_squad_display_names
+
+    configs = get_premium_squads_for_tariff(tariff)
+    connected = set(getattr(subscription, 'connected_squads', None) or [])
+    uuids = [key for key in configs if key in connected]
+    if not uuids:
+        return []
+
+    states = {state.squad_uuid: state for state in await get_states_for_subscription(db, subscription.id)}
+    names = await get_squad_display_names(db, uuids)
+    rows = []
+    for key in sorted(uuids, key=lambda item: (configs[item].sort_order, item)):
+        config = configs[key]
+        state = states.get(key)
+        limit = None
+        if not has_effective_premium_unlimited(state):
+            limit = state.total_limit_bytes if state else config.limit_bytes
+        rows.append(
+            PremiumTrafficRow(
+                squad_uuid=key,
+                name=config.name or names.get(key),
+                used_bytes=(state.used_bytes or 0) if state else 0,
+                limit_bytes=limit,
+            )
+        )
+    return rows
+
+
 def get_squad_record_for_tariff(tariff: Any, squad_uuid: str) -> PremiumSquadConfig:
     """Полная запись одного сквада вне зависимости от текущего значения лимита.
 

@@ -87,6 +87,7 @@ class BotConfigurationService:
         'ADMIN_EMAILS',
         'CABINET_JWT_SECRET',
         'WEB_API_DEFAULT_TOKEN',
+        'SUBPAGE_TRAFFIC_TOKEN',
         'WEB_API_TOKEN_HMAC_SECRET',
         'WEBHOOK_SECRET_TOKEN',
     }
