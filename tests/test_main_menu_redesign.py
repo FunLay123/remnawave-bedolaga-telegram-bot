@@ -125,6 +125,7 @@ async def test_trial_purchase_navigation(monkeypatch):
     user.subscription = SimpleNamespace(is_trial=True, actual_status='trial')
     keyboard = get_main_menu_keyboard(has_active_subscription=True, subscription=user.subscription)
     assert _callbacks(keyboard)[1] == ['menu_subscription', 'menu_buy']
+    assert keyboard.inline_keyboard[1][1].icon_custom_emoji_id == '5258466217273871977'
     callback.data = keyboard.inline_keyboard[1][1].callback_data
     await purchase.start_subscription_purchase(callback, AsyncMock(), user, db)
     assert tariffs.await_args.kwargs['back_callback'] == 'back_to_menu'
@@ -228,8 +229,7 @@ def test_trial_subscription_buy_button_is_primary_with_renew_icon(monkeypatch):
     assert buy.icon_custom_emoji_id == '5334552404736104314'
 
 
-def test_main_menu_extend_button_copies_subscription_extend_without_style(monkeypatch):
-    """В главном меню на месте «Пополнить» — копия «Продлить подписку» без style."""
+def test_main_menu_extend_button_has_own_icon_without_style(monkeypatch):
     from types import SimpleNamespace
 
     _prepare_menu(monkeypatch)
@@ -262,8 +262,8 @@ def test_main_menu_extend_button_copies_subscription_extend_without_style(monkey
     )
 
     assert main_extend.text == 'Продлить'
-    assert main_extend.icon_custom_emoji_id == '5334552404736104314'
-    assert main_extend.icon_custom_emoji_id == subscription_extend.icon_custom_emoji_id
+    assert main_extend.icon_custom_emoji_id == '5258466217273871977'
+    assert subscription_extend.icon_custom_emoji_id == '5334552404736104314'
     assert main_extend.style is None
     assert main_extend.url is None
     assert main_extend.web_app is None

@@ -815,7 +815,7 @@ def get_main_menu_keyboard(
             InlineKeyboardButton(
                 text='Продлить',
                 callback_data='menu_buy' if active_trial else MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
-                icon_custom_emoji_id='5334552404736104314',
+                icon_custom_emoji_id='5258466217273871977',
             ),
         ],
     ]
