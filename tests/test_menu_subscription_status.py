@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from app.handlers.menu import _get_subscription_status
+from app.localization.texts import get_texts
 from tests.fixtures.local_day import reset_local_timezone_cache, use_timezone  # noqa: F401
 
 
@@ -29,7 +30,7 @@ def test_get_subscription_status_marks_trial_as_trial():
 
     status_text = _get_subscription_status(user, texts)
 
-    assert 'Пробная подписка' in status_text
+    assert 'Бесплатный период' in status_text
     assert 'Активна' not in status_text
 
 
@@ -58,6 +59,16 @@ def _user_ending_at(end_date: datetime, *, is_trial: bool = False):
     user = MagicMock()
     user.subscription = subscription
     return user
+
+
+@pytest.mark.usefixtures('complaint_clock')
+@pytest.mark.parametrize(('days', 'suffix'), [(0, 'сегодня'), (1, 'завтра'), (5, '5 дн.')])
+def test_trial_label_in_classic_menu(days, suffix):
+    user = _user_ending_at(_COMPLAINT_NOW + timedelta(days=days, hours=1), is_trial=True)
+    for texts in (get_texts('ru'), DummyTexts()):
+        status = _get_subscription_status(user, texts)
+        assert 'Бесплатный период' in status and suffix in status
+        assert '5359415772844152891' in status
 
 
 @pytest.mark.usefixtures('complaint_clock')

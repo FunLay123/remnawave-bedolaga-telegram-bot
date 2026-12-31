@@ -615,7 +615,7 @@ def _minimal_status_line(subscription, texts, is_daily_tariff: bool) -> str:
             'MAIN_MENU_MIN_LIMITED', '<tg-emoji emoji-id="5359415772844152891">⚠️</tg-emoji> Трафик исчерпан'
         )
     elif getattr(subscription, 'is_trial', False) or actual_status == 'trial':
-        label = texts.t('MAIN_MENU_MIN_TRIAL', '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Пробная')
+        label = texts.t('MAIN_MENU_MIN_TRIAL', '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Бесплатный период')
     elif actual_status == 'active':
         label = texts.t('MAIN_MENU_MIN_ACTIVE', '<tg-emoji emoji-id="5359415772844152891">✅</tg-emoji> Активна')
     else:
@@ -671,7 +671,7 @@ async def _build_single_subscription_block(user: User, texts, db: AsyncSession) 
             # остаются только строки сквадов.
             if not (is_unlimited and premium_lines):
                 traffic_text = _traffic_usage_text(subscription, texts)
-                if premium_lines:
+                if premium_lines and not (getattr(subscription, 'is_trial', False) or actual_status == 'trial'):
                     # Известное ограничение (docs/premium-traffic-limits.md): панель считает
                     # расход на весь аккаунт, и в общей строке сидит трафик премиум-сквадов.
                     traffic_text += ' — включая белые списки'
@@ -695,6 +695,12 @@ async def build_main_menu_rich_html(user: User, texts, db: AsyncSession) -> str:
     logo_url = _resolve_rich_logo_url()
     if logo_url:
         blocks.append(f'<img src="{html.escape(logo_url, quote=True)}"/>')
+
+    from app.utils.trial_welcome import show_trial_welcome, trial_welcome_text
+
+    if show_trial_welcome(user):
+        welcome = await trial_welcome_text(db, user)
+        return ''.join(blocks) + '<p>' + welcome.replace('\n', '<br>') + '</p>'
 
     if settings.is_multi_tariff_enabled():
         heading = texts.t('MAIN_MENU_RICH_SUBSCRIPTIONS_HEADING', '📱 Подписки')

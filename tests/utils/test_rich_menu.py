@@ -233,13 +233,29 @@ async def test_minimal_status_line_per_state(monkeypatch, status, days_left, exp
     assert expected in plain
 
 
-async def test_minimal_menu_without_subscription_has_no_trial_link(monkeypatch):
-    """Пробный период переехал на экран подписки — в главном сообщении ссылки на него нет."""
+@pytest.mark.parametrize('trial', [True, False])
+async def test_trial_status_and_premium_counters(monkeypatch, trial):
+    _patch_content_sources(monkeypatch)
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: True)
+    monkeypatch.setattr(rich_menu, 'get_tariff_by_id', AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(rich_menu, 'premium_squad_lines', AsyncMock(return_value=['Белые списки: 1/3 ГБ']))
+    sub = _make_subscription(datetime.now(UTC), is_trial=trial)
+    sub.tariff_id = 1
+    body = await rich_menu.build_main_menu_rich_html(_make_user(sub), DummyTexts(), AsyncMock())
+    assert ('Бесплатный период' in body) == trial
+    assert '5359415772844152891' in body
+    assert 'Белые списки: 1/3 ГБ' in body and 'Трафик:' in body
+    assert ('включая белые списки' in body) != trial
+
+
+async def test_minimal_menu_after_used_trial_has_no_trial_link(monkeypatch):
+    """Использованный пробник повторно не предлагаем."""
     _patch_content_sources(monkeypatch)
     monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
     monkeypatch.setattr(settings, 'TRIAL_DURATION_DAYS', 3, raising=False)
 
-    html_out = await rich_menu.build_main_menu_rich_html(_make_user(None, trial_used=False), DummyTexts(), AsyncMock())
+    html_out = await rich_menu.build_main_menu_rich_html(_make_user(None, trial_used=True), DummyTexts(), AsyncMock())
 
     assert html_out.startswith('<p>Нет активной подписки')
     assert 'trial' not in html_out

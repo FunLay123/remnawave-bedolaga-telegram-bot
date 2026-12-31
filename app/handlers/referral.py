@@ -94,15 +94,20 @@ async def show_referral_info(callback: types.CallbackQuery, db_user: User, db: A
         # Сбой статистики лимита не должен прятать саму партнёрку и ссылку:
         # хелпер возвращает None и пишет предупреждение.
         connection_bonus = await load_connection_bonus(db, db_user.id)
+        from app.services.trial_activation_service import resolve_bot_trial_days
+
+        available = is_trial_available_for_referral(db_user)
+        base_days = await resolve_trial_base_days(db, db_user)
         text, keyboard = build_days_only_referral_screen(
             user=db_user,
             summary=summary,
             bot_referral_link=bot_referral_link,
-            trial_available=is_trial_available_for_referral(db_user),
+            trial_available=available,
+            personal_trial_days=await resolve_bot_trial_days(db, db_user, base_days) if available else None,
             connection_bonus=connection_bonus,
             # База триала — из действующего тарифа: экран обещает другу его срок
             # плюс реферальный бонус, и настройка здесь лишь запасной вариант.
-            trial_base_days=await resolve_trial_base_days(db, db_user),
+            trial_base_days=base_days,
         )
         # force_text: с ENABLE_LOGO_MODE экран уходит фото-сообщением, а CTA
         # «Начать триал» и следующий activate_trial редактируют текст сообщения.

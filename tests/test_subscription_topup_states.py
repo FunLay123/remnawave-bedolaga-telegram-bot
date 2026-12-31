@@ -1,4 +1,4 @@
-"""Single-tariff subscription menu exposes «Пополнить» for every subscription state."""
+"""Single-tariff subscription menu hides «Пополнить» during a free trial."""
 
 from __future__ import annotations
 
@@ -94,15 +94,19 @@ def test_active_tariff_keeps_devices_and_topup_row(monkeypatch):
     assert ['subscription_manage_devices', 'balance_topup'] in _rows(markup)
 
 
-def test_active_trial_gets_topup_in_separate_row(monkeypatch):
+def test_active_trial_hides_topup(monkeypatch):
     _patch_single_tariff(monkeypatch)
     markup = _keyboard(_subscription(status='active', is_trial=True), is_trial=True)
 
     callbacks = _callbacks(markup)
-    assert callbacks.count('balance_topup') == 1
+    assert 'balance_topup' not in callbacks
     assert 'subscription_upgrade' in callbacks
     assert 'subscription_manage_devices' not in callbacks
-    assert ['balance_topup'] in _rows(markup)
+
+
+def test_expired_trial_keeps_topup(monkeypatch):
+    _patch_single_tariff(monkeypatch)
+    markup = _keyboard(_subscription(status='expired', is_trial=True), is_trial=True)
     assert _topup_button(markup).text == 'Пополнить'
     assert _topup_button(markup).icon_custom_emoji_id == TOPUP_ICON
 

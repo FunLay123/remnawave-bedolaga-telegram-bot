@@ -1,6 +1,13 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
 from app.config import settings
-from app.keyboards.inline import get_main_menu_keyboard, get_subscription_keyboard
+from app.keyboards.inline import get_main_menu_keyboard, get_main_menu_keyboard_async, get_subscription_keyboard
+from app.localization.texts import get_texts
 from app.services.support_settings_service import SupportSettingsService
+from app.utils.rich_menu import build_main_menu_rich_html
 
 
 def _prepare_menu(monkeypatch):
@@ -25,6 +32,102 @@ def _prepare_menu(monkeypatch):
 
 def _callbacks(keyboard):
     return [[button.callback_data for button in row] for row in keyboard.inline_keyboard]
+
+
+@pytest.mark.parametrize(
+    ('referrer', 'campaign', 'label'),
+    [
+        (None, None, '3 дня'),
+        (1, None, '6 дней'),
+        (None, 14, '14 дней'),
+        (None, 1, '1 день'),
+        (None, 2, '2 дня'),
+        (None, 11, '11 дней'),
+        (None, 21, '21 день'),
+    ],
+)
+async def test_trial_welcome(monkeypatch, referrer, campaign, label):
+    from app.handlers.menu import get_main_menu_text
+
+    _prepare_menu(monkeypatch)
+    for key, value in {
+        'TRIAL_DURATION_DAYS': 5,
+        'TRIAL_DISABLED_FOR': 'none',
+        'TRIAL_ACTIVATION_PRICE': 0,
+        'REFERRAL_PROGRAM_ENABLED': True,
+        'REFERRAL_REWARD_SCHEME': 'days_only',
+        'REFERRAL_TRIAL_BONUS_DAYS': 3,
+        'SALES_MODE': 'tariffs',
+        'PREMIUM_TRAFFIC_ENABLED': True,
+    }.items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    tariff = SimpleNamespace(
+        trial_duration_days=3,
+        traffic_limit_gb=12,
+        device_limit=1,
+        allowed_squads=['white'],
+        server_traffic_limits={'white': {'traffic_limit_gb': 3}, 'other': 7},
+    )
+    monkeypatch.setattr('app.database.crud.tariff.get_trial_tariff', AsyncMock(return_value=tariff))
+    monkeypatch.setattr(
+        'app.services.campaign_service.get_registered_campaign_trial_days', AsyncMock(return_value=campaign)
+    )
+    user = SimpleNamespace(
+        id=8,
+        subscription=None,
+        subscriptions=[],
+        balance_kopeks=0,
+        referred_by_id=referrer,
+        auth_type='telegram',
+        is_trial_already_used=lambda: False,
+    )
+    db = AsyncMock()
+    keyboard = await get_main_menu_keyboard_async(db, user=user)
+    assert _callbacks(keyboard) == [['trial_activate_menu'], ['menu_buy'], ['menu_referrals'], ['menu_support']]
+    trial, buy = [row[0] for row in keyboard.inline_keyboard[:2]]
+    assert trial.text == f'Попробовать бесплатно — {label}'
+    assert trial.icon_custom_emoji_id == '5084923566848213749' and trial.style == 'primary'
+    assert buy.text == 'Купить подписку' and buy.icon_custom_emoji_id == '5258466217273871977'
+    for render in (build_main_menu_rich_html, get_main_menu_text):
+        body = await render(user, get_texts('ru'), db)
+        assert 'Добро пожаловать в Asteria!' in body and label in body and 'Баланс' not in body
+        assert 'Трафик: 12 ГБ' in body and 'Белые списки: 3 ГБ из 12 ГБ' in body and 'Устройств: 1' in body
+        assert all(
+            icon in body
+            for icon in ('5206508932742269444', '5116444615301399317', '5449444442056441600', '5237868881267153432')
+        )
+    tariff.traffic_limit_gb = 15
+    tariff.server_traffic_limits = {}
+    body = await build_main_menu_rich_html(user, get_texts('ru'), db)
+    assert 'Трафик: 15 ГБ' in body and 'Белые списки' not in body
+
+
+async def test_trial_purchase_navigation(monkeypatch):
+    from app.handlers.subscription import purchase, tariff_purchase
+
+    _prepare_menu(monkeypatch)
+    monkeypatch.setattr(settings, 'SALES_MODE', 'tariffs')
+    monkeypatch.setattr(settings, 'TRIAL_DURATION_DAYS', 3)
+    monkeypatch.setattr(settings, 'TRIAL_DISABLED_FOR', 'none')
+    monkeypatch.setattr(settings, 'TRIAL_ACTIVATION_PRICE', 0)
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    menu = AsyncMock()
+    tariffs = AsyncMock()
+    monkeypatch.setattr('app.handlers.menu.show_main_menu', menu)
+    monkeypatch.setattr(purchase, '_classic_days_are_available', AsyncMock(return_value=False))
+    monkeypatch.setattr(tariff_purchase, 'show_tariffs_list', tariffs)
+    user = SimpleNamespace(language='ru', subscription=None, auth_type='telegram', is_trial_already_used=lambda: False)
+    db = AsyncMock()
+    callback = AsyncMock(data='menu_subscription')
+    await purchase.show_subscription_info(callback, user, db)
+    menu.assert_awaited_once_with(callback, user, db)
+    user.subscription = SimpleNamespace(is_trial=True, actual_status='trial')
+    keyboard = get_main_menu_keyboard(has_active_subscription=True, subscription=user.subscription)
+    assert _callbacks(keyboard)[1] == ['menu_subscription', 'menu_buy']
+    callback.data = keyboard.inline_keyboard[1][1].callback_data
+    await purchase.start_subscription_purchase(callback, AsyncMock(), user, db)
+    assert tariffs.await_args.kwargs['back_callback'] == 'back_to_menu'
 
 
 def test_main_menu_has_connect_subscription_extend_and_support_rows(monkeypatch):

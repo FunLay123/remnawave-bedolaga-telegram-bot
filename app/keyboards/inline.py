@@ -304,10 +304,18 @@ async def get_main_menu_keyboard_async(
         return await MenuLayoutService.build_keyboard(db, context)
 
     trial_available = False
+    trial_days = None
     if not has_active_subscription and user is not None:
-        from app.services.trial_activation_service import is_trial_available_for_user
+        from app.services.trial_activation_service import (
+            get_trial_base_days_from_db,
+            is_trial_available_for_user,
+            resolve_bot_trial_days,
+        )
+        from app.utils.trial_welcome import show_trial_welcome
 
         trial_available = is_trial_available_for_user(user)
+        if trial_available and show_trial_welcome(user):
+            trial_days = await resolve_bot_trial_days(db, user, await get_trial_base_days_from_db(db))
 
     # Fallback на синхронную версию
     return get_main_menu_keyboard(
@@ -321,6 +329,7 @@ async def get_main_menu_keyboard_async(
         show_resume_checkout=show_resume_checkout,
         has_saved_cart=has_saved_cart,
         trial_available=trial_available,
+        trial_days=trial_days,
         is_moderator=is_moderator,
         custom_buttons=custom_buttons,
     )
@@ -751,6 +760,7 @@ def get_main_menu_keyboard(
     has_saved_cart: bool = False,  # Новый параметр для отображения уведомления о сохраненной корзине
     trial_available: bool = False,
     *,
+    trial_days: int | None = None,
     is_moderator: bool = False,
     custom_buttons: list[InlineKeyboardButton] | None = None,
 ) -> InlineKeyboardMarkup:
@@ -777,6 +787,7 @@ def get_main_menu_keyboard(
         )
 
     trial_cta = trial_available and not has_active_subscription
+    active_trial = has_active_subscription and getattr(subscription, 'is_trial', False)
     if trial_cta:
         connect_text = 'Активировать пробный период'
         connect_callback = 'trial_activate_menu'
@@ -803,11 +814,20 @@ def get_main_menu_keyboard(
             ),
             InlineKeyboardButton(
                 text='Продлить',
-                callback_data=MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
+                callback_data='menu_buy' if active_trial else MAIN_MENU_SUBSCRIPTION_EXTEND_CALLBACK,
                 icon_custom_emoji_id='5334552404736104314',
             ),
         ],
     ]
+
+    if trial_cta and trial_days:
+        from app.utils.trial_welcome import trial_button
+
+        buy = apply_button_style(
+            InlineKeyboardButton(text=texts.MENU_BUY_SUBSCRIPTION, callback_data='menu_buy'), 'subscription:buy'
+        )
+        keyboard[0] = [trial_button(trial_days, 'trial_activate_menu')]
+        keyboard[1] = [buy.model_copy(update={'icon_custom_emoji_id': '5258466217273871977'})]
 
     if settings.is_referral_program_enabled():
         keyboard.append(
@@ -1251,8 +1271,8 @@ def get_subscription_keyboard(
                     )
                 ]
             )
-            # Триалу устройства недоступны, поэтому «Пополнить» отдельным рядом.
-            keyboard.append([topup_button])
+            if hide_dead_actions:
+                keyboard.append([topup_button])
         else:
             # Проверяем, является ли тариф суточным
             tariff = getattr(subscription, 'tariff', None) if subscription else None

@@ -88,6 +88,17 @@ def get_base_trial_duration_days(user: User, total_days: int) -> int:
     return max(0, total - _applied_referral_trial_bonus(user))
 
 
+async def get_bot_trial_tariff(db: AsyncSession):
+    if not settings.is_tariffs_mode():
+        return None
+    from app.database.crud.tariff import get_tariff_by_id, get_trial_tariff
+
+    tariff = await get_trial_tariff(db)
+    if tariff is None and (tariff_id := settings.get_trial_tariff_id()) > 0:
+        tariff = await get_tariff_by_id(db, tariff_id)
+    return tariff
+
+
 async def get_trial_base_days_from_db(
     db: AsyncSession,
     trial_tariff: object | None = None,
@@ -96,13 +107,7 @@ async def get_trial_base_days_from_db(
     base_days = settings.TRIAL_DURATION_DAYS
     if settings.is_tariffs_mode():
         if trial_tariff is None:
-            from app.database.crud.tariff import get_tariff_by_id, get_trial_tariff
-
-            trial_tariff = await get_trial_tariff(db)
-            if trial_tariff is None:
-                trial_tariff_id = settings.get_trial_tariff_id()
-                if trial_tariff_id > 0:
-                    trial_tariff = await get_tariff_by_id(db, trial_tariff_id)
+            trial_tariff = await get_bot_trial_tariff(db)
         if trial_tariff is not None:
             base_days = getattr(trial_tariff, 'trial_duration_days', None) or base_days
     return base_days

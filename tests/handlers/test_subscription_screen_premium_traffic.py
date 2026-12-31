@@ -200,6 +200,17 @@ async def test_screen_shows_a_line_per_connected_whitelist():
 
 
 @pytest.mark.anyio('asyncio')
+@pytest.mark.parametrize(('status', 'trial'), [('trial', True), ('active', True), ('active', False), ('expired', True)])
+async def test_trial_traffic_suffix(status, trial):
+    sub = _subscription(limit_gb=100, used_gb=12.3)
+    sub.status = sub.actual_status = status
+    sub.is_trial = trial
+    text = await _render(sub, tariff=_tariff())
+    assert len(_squad_lines(text)) == 2
+    assert ('включая белые списки' in text) == (not trial or status == 'expired')
+
+
+@pytest.mark.anyio('asyncio')
 async def test_unlimited_overall_hides_the_total_line_but_keeps_whitelists():
     """Безлимитный общий трафик при белых списках — общая строка уходит."""
     text = await _render(_subscription(limit_gb=0, used_gb=50.0), tariff=_tariff())

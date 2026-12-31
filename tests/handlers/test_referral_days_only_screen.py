@@ -557,10 +557,10 @@ def test_no_subscription_screen_has_trial_cta_and_no_link():
     assert 'Ваша статистика' not in text
 
     rows = keyboard.inline_keyboard
-    assert [button.text for button in rows[0]] == ['Начать пробный период']
+    assert [button.text for button in rows[0]] == ['Попробовать бесплатно — 3 дня']
     assert rows[0][0].callback_data == 'referral_start_trial'
     assert rows[0][0].style == 'primary'
-    assert rows[0][0].icon_custom_emoji_id == '5314310000531766389'
+    assert rows[0][0].icon_custom_emoji_id == '5084923566848213749'
     assert rows[-1][0].text == 'Назад'
     assert rows[-1][0].callback_data == 'back_to_menu'
 
@@ -677,6 +677,7 @@ async def test_show_referral_info_renders_days_only_screen_as_text(monkeypatch):
     async def fake_edit(callback, text, keyboard, parse_mode='HTML', *, force_text=False):
         captured['force_text'] = force_text
         captured['text'] = text
+        captured['cta'] = keyboard.inline_keyboard[0][0].text
 
     async def fake_base_days(db, user):
         return 7
@@ -684,6 +685,7 @@ async def test_show_referral_info_renders_days_only_screen_as_text(monkeypatch):
     monkeypatch.setattr(referral_handler, 'get_user_referral_summary', fake_summary)
     monkeypatch.setattr(referral_handler, 'is_trial_available_for_referral', lambda user: True)
     monkeypatch.setattr(referral_handler, 'resolve_trial_base_days', fake_base_days)
+    monkeypatch.setattr('app.services.campaign_service.get_registered_campaign_trial_days', AsyncMock(return_value=14))
     monkeypatch.setattr(referral_handler, 'load_connection_bonus', AsyncMock(return_value=None))
     monkeypatch.setattr(referral_handler, 'edit_or_answer_photo', fake_edit)
 
@@ -694,6 +696,7 @@ async def test_show_referral_info_renders_days_only_screen_as_text(monkeypatch):
     await referral_handler.show_referral_info(callback, _user(subscriptions=[]), SimpleNamespace())
 
     assert captured['force_text'] is True
+    assert captured['cta'] == 'Попробовать бесплатно — 14 дней'
     # База триала из действующего тарифа доходит до экрана.
     assert '       <b>10 дней</b> пробного периода вместо 7' in captured['text']
     callback.answer.assert_awaited_once()

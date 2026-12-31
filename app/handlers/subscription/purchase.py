@@ -321,6 +321,14 @@ async def show_subscription_info(
     subscription = db_user.subscription
 
     if not subscription:
+        from app.utils.trial_welcome import show_trial_welcome
+
+        if show_trial_welcome(db_user):
+            from app.handlers.menu import show_main_menu
+
+            await show_main_menu(callback, db_user, db)
+            return
+
         trial_offered = is_trial_offered(db_user)
         if trial_offered:
             no_subscription_body = (
@@ -501,7 +509,10 @@ async def show_subscription_info(
     # расход на весь аккаунт, и в общем трафике сидит трафик премиум-сквадов.
     # Пока учёт не разделён, честно говорим об этом рядом с цифрой — строки
     # сквадов ниже показывают, из чего она складывается.
-    if premium_lines:
+    current_trial = (subscription.is_trial or subscription.status == 'trial') and actual_status not in {
+        'expired', 'disabled'
+    }
+    if premium_lines and not current_trial:
         traffic_used_display += texts.t('SUBSCRIPTION_TRAFFIC_INCLUDES_PREMIUM', ' — включая белые списки')
 
     # Минималистичный экран: заголовок, срок, устройства, трафик. Шаблон зашит в коде —

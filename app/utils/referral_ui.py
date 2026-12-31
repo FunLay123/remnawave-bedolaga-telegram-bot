@@ -57,7 +57,6 @@ ICON_SHARE_ID = '5334552404736104314'
 ICON_LIST_ID = '5258274739041883702'
 ICON_NEW_ID = '5296372434692234934'
 ICON_HEADER_ID = '5359415772844152891'
-ICON_HOME_ID = '5314310000531766389'
 ICON_INVITE_BUTTON_ID = '5343636681473935403'
 ICON_SUBSCRIPTION_ID = '5431374840332302296'
 ICON_CONNECT_ID = '5084923566848213749'
@@ -552,14 +551,11 @@ def _activation_cta(trial_available: bool) -> str:
     return 'Чтобы приглашать друзей, оформите подписку.'
 
 
-def _activation_button(trial_available: bool) -> InlineKeyboardButton:
+def _activation_button(trial_available: bool, days: int) -> InlineKeyboardButton:
     if trial_available:
-        return InlineKeyboardButton(
-            text='Начать пробный период',
-            callback_data='referral_start_trial',
-            icon_custom_emoji_id=ICON_HOME_ID,
-            style='primary',
-        )
+        from app.utils.trial_welcome import trial_button
+
+        return trial_button(days, 'referral_start_trial')
     return InlineKeyboardButton(
         text='Моя подписка',
         callback_data='menu_subscription',
@@ -635,6 +631,7 @@ def build_days_only_referral_screen(
     trial_available: bool,
     connection_bonus: ConnectionBonusStatus | None = None,
     trial_base_days: int | None = None,
+    personal_trial_days: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Собирает текст и клавиатуру партнёрки для схемы «только дни».
 
@@ -656,7 +653,7 @@ def build_days_only_referral_screen(
         blocks.append(_activation_cta(trial_available))
         text = '\n\n'.join(block for block in blocks if block)
         keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[[_activation_button(trial_available)], [back_button()]],
+            inline_keyboard=[[_activation_button(trial_available, personal_trial_days or base_days)], [back_button()]],
         )
         return text, keyboard
 

@@ -1306,7 +1306,7 @@ def _get_subscription_status(user: User, texts, is_daily_tariff: bool = False) -
         if days_left > 1 and end_date_text:
             return texts.t(
                 'SUB_STATUS_TRIAL_ACTIVE',
-                '🎁 Пробная подписка\n📅 до {end_date} ({days} дн.)',
+                '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Бесплатный период\n📅 до {end_date} ({days} дн.)',
             ).format(
                 end_date=end_date_text,
                 days=days_left,
@@ -1314,11 +1314,11 @@ def _get_subscription_status(user: User, texts, is_daily_tariff: bool = False) -
         if days_left == 1:
             return texts.t(
                 'SUB_STATUS_TRIAL_TOMORROW',
-                '🎁 Пробная подписка\n⚠️ истекает завтра!',
+                '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Бесплатный период\n⚠️ истекает завтра!',
             )
         return texts.t(
             'SUB_STATUS_TRIAL_TODAY',
-            '🎁 Пробная подписка\n⚠️ истекает сегодня!',
+            '<tg-emoji emoji-id="5359415772844152891">🎁</tg-emoji> Бесплатный период\n⚠️ истекает сегодня!',
         )
 
     if actual_status == 'active':
@@ -1414,6 +1414,10 @@ async def _get_multi_tariff_status(user, texts, db: AsyncSession) -> tuple[str, 
 
 async def get_main_menu_text(user, texts, db: AsyncSession):
     from app.config import settings
+    from app.utils.trial_welcome import show_trial_welcome, trial_welcome_text
+
+    if show_trial_welcome(user):
+        return await trial_welcome_text(db, user)
 
     # Multi-tariff: show summary of all subscriptions
     if settings.is_multi_tariff_enabled():
