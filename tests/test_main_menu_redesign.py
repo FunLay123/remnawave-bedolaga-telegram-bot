@@ -272,7 +272,7 @@ def test_main_menu_extend_button_has_own_icon_without_style(monkeypatch):
 
 
 def test_subscription_screen_hides_gift_and_tariff_tab_and_exposes_extracted_items(monkeypatch):
-    """Подарок и «Тариф» скрыты; устройства, перевыпуск и промокод — отдельные пункты."""
+    """Промокод скрыт; управление устройствами и перевыпуск остаются."""
     from types import SimpleNamespace
 
     monkeypatch.setattr(settings, 'SUBSCRIPTION_REVOKE_ENABLED', True, raising=False)
@@ -294,7 +294,8 @@ def test_subscription_screen_hides_gift_and_tariff_tab_and_exposes_extracted_ite
     assert 'subscription_gift' not in callbacks
     assert 'instant_switch' not in callbacks
     assert 'subscription_connect' not in callbacks
-    for expected in ('subscription_manage_devices', 'subscription_revoke', 'menu_promocode'):
+    assert 'menu_promocode' not in callbacks
+    for expected in ('subscription_manage_devices', 'subscription_revoke'):
         assert expected in callbacks
 
 
@@ -307,31 +308,94 @@ def test_connect_without_subscription_leads_to_subscription_screen(monkeypatch):
     assert _callbacks(keyboard)[0] == ['menu_subscription']
 
 
-def test_subscription_screen_uses_short_labels_and_row_layout(monkeypatch):
-    """Минималистичная клавиатура: Продлить / Устройства+Пополнить / Перевыпустить+Промокод / Назад."""
+@pytest.mark.parametrize('trial', [True, False])
+@pytest.mark.parametrize('enabled', [True, False])
+def test_subscription_screen_uses_short_labels_and_row_layout(monkeypatch, trial, enabled):
     from types import SimpleNamespace
 
     monkeypatch.setattr(type(settings), 'is_subscription_revoke_enabled', lambda self: True)
     # Без режима тарифов подписка без тарифа не считается «старой» и получает «Продлить».
     monkeypatch.setattr(type(settings), 'is_tariffs_mode', lambda self: False)
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    monkeypatch.setattr(type(settings), 'is_adblock_dns_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_subscription_proxy_enabled', lambda self: True)
     sub = SimpleNamespace(
         id=1,
         tariff=None,
         tariff_id=None,
         status='active',
-        actual_status='active',
+        actual_status='trial' if trial else 'active',
+        adblock_dns_enabled=enabled,
         traffic_limit_gb=0,
         end_date=None,
         is_daily_paused=False,
     )
 
-    keyboard = get_subscription_keyboard('ru', has_subscription=True, subscription=sub)
+    keyboard = get_subscription_keyboard('ru', has_subscription=True, subscription=sub, is_trial=trial)
     rows = [[(button.text, button.callback_data) for button in row] for row in keyboard.inline_keyboard]
 
-    assert rows[0] == [('Продлить подписку', 'subscription_extend')]
-    assert rows[1] == [('Устройства', 'subscription_manage_devices'), ('Пополнить', 'balance_topup')]
-    assert rows[-2] == [('Перевыпустить', 'subscription_revoke'), ('Промокод', 'menu_promocode')]
+    if trial:
+        assert rows[0][0][1] == 'subscription_upgrade'
+    else:
+        assert rows[0] == [('Продлить подписку', 'subscription_extend')]
+        assert rows[1] == [('Устройства', 'subscription_manage_devices'), ('Пополнить', 'balance_topup')]
+    label = 'Реклама отключена' if enabled else 'Отключить рекламу'
+    assert rows[-2] == [('Перевыпустить', 'subscription_revoke'), (label, 'sub_adblock')]
+    assert keyboard.inline_keyboard[-2][-1].style is None
     assert rows[-1][0][1] == 'back_to_menu'
+
+
+def test_before_trial_preserves_welcome_and_separate_purchase_screen(monkeypatch):
+    _prepare_menu(monkeypatch)
+    welcome = get_main_menu_keyboard(trial_available=True, trial_days=3)
+    assert all('menu_promocode' not in row for row in _callbacks(welcome))
+    rows = _callbacks(get_subscription_keyboard(show_trial=True))
+    assert ['menu_promocode'] in rows
+    assert ['trial_activate_menu'] in rows
+    assert all('sub_adblock' not in row for row in rows)
+
+
+def test_link_setting_and_proxy_guard(monkeypatch):
+    from app.utils.subscription_utils import get_display_subscription_link
+
+    assert type(settings).normalize_connect_button_mode('Link') == 'link'
+    _prepare_menu(monkeypatch)
+    monkeypatch.setattr(settings, 'CONNECT_BUTTON_MODE', 'link')
+    monkeypatch.setattr(settings, 'SUBSCRIPTION_PROXY_HOSTS', 'proxy.example')
+    monkeypatch.setattr(settings, 'SUBSCRIPTION_PROXY_UPSTREAM', 'http://internal')
+    for url in (None, 'https://proxy.example.invalid/test', 'http://internal/test', 'happ://test'):
+        sub = SimpleNamespace(subscription_url=url)
+        assert get_display_subscription_link(sub) is None
+        button = get_main_menu_keyboard(has_active_subscription=True, subscription=sub).inline_keyboard[0][0]
+        assert button.url is None
+        assert button.callback_data == 'subscription_connect'
+
+
+@pytest.mark.parametrize('trial', [False, True])
+def test_link_connect_uses_personal_proxy_url_at_each_stage(monkeypatch, trial):
+    from app.handlers.subscription.purchase import _build_trial_success_keyboard
+    from app.handlers.subscription.revoke import _build_revoke_success_keyboard
+    from app.services.remnawave_webhook_service import RemnaWaveWebhookService
+
+    _prepare_menu(monkeypatch)
+    monkeypatch.setattr(settings, 'CONNECT_BUTTON_MODE', 'link')
+    monkeypatch.setattr(settings, 'SUBSCRIPTION_PROXY_HOSTS', 'proxy.example')
+    monkeypatch.setattr(settings, 'SUBSCRIPTION_PROXY_UPSTREAM', 'http://internal')
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    url = 'https://proxy.example/sub/test?x=1'
+    sub = SimpleNamespace(subscription_url=url, is_trial=trial, is_active=True)
+    menu = get_main_menu_keyboard(has_active_subscription=True, subscription=sub)
+    assert menu.inline_keyboard[0][0].url == url
+    for keyboard in (
+        menu,
+        _build_trial_success_keyboard(get_texts('ru'), url, 'link'),
+        _build_revoke_success_keyboard('ru', url),
+        RemnaWaveWebhookService._get_connect_keyboard(None, SimpleNamespace(language='ru'), sub),
+    ):
+        connect = keyboard.inline_keyboard[0][0]
+        assert connect.url == url
+        assert connect.callback_data is None
+        assert connect.web_app is None
 
 
 def test_subscription_topup_button_copies_main_menu_design(monkeypatch):

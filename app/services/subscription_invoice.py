@@ -32,12 +32,13 @@ from aiogram.types import InlineKeyboardMarkup
 from sqlalchemy import select
 
 from app.config import settings
-from app.database.models import User
+from app.database.models import Subscription, User
 from app.services.user_cart_service import user_cart_service
 from app.utils.formatters import format_days_declension
 from app.utils.notification_emoji import style_notification_text
 from app.utils.payment_button_styles import styled_button
 from app.utils.payment_utils import PAYMENT_BULLET, PAYMENT_SCREEN_HEADER, PAYMENT_SUB_BULLET
+from app.utils.subscription_utils import direct_connect_url
 from app.utils.timezone import format_local_datetime
 
 
@@ -721,6 +722,7 @@ async def _notify(
     *,
     status: str = 'receipt',
     retry_callback: str = 'menu_buy',
+    connect_url: str | None = None,
 ):
     if not bot or not chat_id or not settings.is_notifications_enabled():
         return
@@ -758,7 +760,10 @@ async def _notify(
             action = styled_button('nav:my_subscription', 'Моя подписка', callback_data='menu_subscription')
             markup = InlineKeyboardMarkup(inline_keyboard=[[action], [home]])
         else:
-            action = styled_button('subscription:connect', 'Подключиться', callback_data='subscription_connect')
+            action = styled_button(
+                'subscription:connect', 'Подключиться',
+                url=connect_url, callback_data=None if connect_url else 'subscription_connect',
+            )
             rows = [[action]]
             if receipt.bonus_days > 0:
                 rows.append(
@@ -1055,7 +1060,19 @@ async def finish_checkout(db, user, bot, amount: int, metadata: dict | None) -> 
             await user_cart_service.delete_cart_version(uid, token)
         except Exception:
             logger.exception('Не удалось удалить исполненную корзину заказа', user_id=uid)
-        await _notify(bot, chat_id, amount, balance, receipt)
+        connect_url = None
+        if settings.CONNECT_BUTTON_MODE == 'link' and not receipt.renewed and sink.get('subscription_id'):
+            # Синхронизация панели пишет URL в другой сессии. Берём свежую ссылку именно оплаченной подписки.
+            try:
+                url = await db.scalar(
+                    select(Subscription.subscription_url).where(
+                        Subscription.id == sink['subscription_id'], Subscription.user_id == uid
+                    )
+                )
+                connect_url = direct_connect_url(url)
+            except Exception:
+                logger.warning('Не удалось получить ссылку для чека', user_id=uid)
+        await _notify(bot, chat_id, amount, balance, receipt, connect_url=connect_url)
         return True
 
     if sink.get('debited'):

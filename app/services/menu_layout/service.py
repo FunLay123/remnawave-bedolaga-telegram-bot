@@ -1049,6 +1049,22 @@ class MenuLayoutService:
             text = cls._format_dynamic_text(text, context, texts)
 
         # Строим кнопку в зависимости от типа
+        if action == 'menu_promocode' and button_type in ('builtin', 'callback') and context.subscription:
+            from app.keyboards.inline import get_subscription_adblock_button
+
+            return get_subscription_adblock_button(context.language, context.subscription)
+        if (
+            action == 'subscription_connect'
+            and button_type in ('builtin', 'callback')
+            and open_mode == 'callback'
+            and context.has_active_subscription
+            and not settings.is_multi_tariff_enabled()
+        ):
+            from app.utils.subscription_utils import direct_connect_url
+
+            url = direct_connect_url(getattr(context.subscription, 'subscription_url', None))
+            if url:
+                return InlineKeyboardButton(text=text, url=url, icon_custom_emoji_id=custom_emoji_id)
         if button_type == 'url':
             return InlineKeyboardButton(text=text, url=action, icon_custom_emoji_id=custom_emoji_id)
         if button_type == 'mini_app':

@@ -58,8 +58,8 @@ def _action_callback(action: str, sub_id: int | None) -> str:
 
 def _back_callback(sub_id: int | None) -> str:
     if settings.is_multi_tariff_enabled() and sub_id:
-        return f'subscription_connect:{sub_id}'
-    return 'subscription_connect'
+        return f'sm:{sub_id}'
+    return 'menu_subscription'
 
 
 def _screen_keyboard(texts, sub_id: int | None, enabled: bool) -> InlineKeyboardMarkup:

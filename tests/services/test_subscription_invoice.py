@@ -82,11 +82,15 @@ def _accepted(**overrides):
     return overrides
 
 
-@pytest.mark.parametrize('renewed', [False, True])
-async def test_invoice_is_one_shot_and_reports_final_balance(monkeypatch, cart_service, renewed):
+@pytest.mark.parametrize(('renewed', 'direct'), [(False, False), (False, True), (True, True)])
+async def test_invoice_is_one_shot_and_reports_final_balance(monkeypatch, cart_service, renewed, direct):
     user = SimpleNamespace(id=USER_ID, telegram_id=45, language='ru', balance_kopeks=BALANCE)
     bot = AsyncMock()
     db = AsyncMock()
+    monkeypatch.setattr(invoice.settings, 'CONNECT_BUTTON_MODE', 'link' if direct else 'guide')
+    monkeypatch.setattr(invoice.settings, 'SUBSCRIPTION_PROXY_HOSTS', 'proxy.example')
+    monkeypatch.setattr(invoice.settings, 'SUBSCRIPTION_PROXY_UPSTREAM', 'http://internal')
+    db.scalar.return_value = 'https://proxy.example/sub/paid'
     cart = dict(
         user_id=USER_ID,
         cart_mode='extend',
@@ -101,7 +105,9 @@ async def test_invoice_is_one_shot_and_reports_final_balance(monkeypatch, cart_s
         assert notify_user is False
         calls.append((data['subscription_id'], notify_user))
         user.balance_kopeks -= PRICE
-        receipt.update(
+        auto._set_receipt(
+            receipt,
+            subscription_id=8,
             renewed=renewed,
             days=30,
             end_date=datetime(2027, 1, 11, 12, tzinfo=UTC),
@@ -129,9 +135,12 @@ async def test_invoice_is_one_shot_and_reports_final_balance(monkeypatch, cart_s
     text = message['text']
     assert ('Подписка продлена' if renewed else 'Подписка активирована') in text
     assert '11.01.2027' in text and '199 ₽' in text and 'Баланс: 1 ₽' in text
-    assert message['reply_markup'].inline_keyboard[0][0].callback_data == (
-        'menu_subscription' if renewed else 'subscription_connect'
-    )
+    button = message['reply_markup'].inline_keyboard[0][0]
+    if direct and not renewed:
+        assert button.url == 'https://proxy.example/sub/paid'
+        assert button.callback_data is None
+    else:
+        assert button.callback_data == ('menu_subscription' if renewed else 'subscription_connect')
     assert message['reply_markup'].inline_keyboard[1][0].callback_data == 'back_to_menu'
     assert 'Этот заказ уже обрабатывается' in bot.send_message.await_args_list[1].kwargs['text']
 

@@ -45,6 +45,7 @@ from app.services.grace_access_service import GraceReason
 from app.services.notification_delivery_service import NotificationType, notification_delivery_service
 from app.services.panel_sync import WEBHOOK, panel_date_behind_paid_renewal, project_onto_subscription, read_panel_user
 from app.utils.miniapp_buttons import build_miniapp_or_callback_button, build_subscription_extend_button
+from app.utils.subscription_utils import direct_connect_url
 
 
 logger = structlog.get_logger(__name__)
@@ -1024,9 +1025,15 @@ class RemnaWaveWebhookService:
             ]
         )
 
-    def _get_connect_keyboard(self, user: User) -> InlineKeyboardMarkup:
+    def _get_connect_keyboard(self, user: User, subscription: Subscription | None = None) -> InlineKeyboardMarkup:
         texts = get_texts(user.language)
         button_text = texts.get('CONNECT_BUTTON', 'Connect')
+        url = direct_connect_url(getattr(subscription, 'subscription_url', None))
+        if url:
+            button = InlineKeyboardButton(
+                text=button_text, url=url, style='primary', icon_custom_emoji_id='5084923566848213749'
+            )
+            return InlineKeyboardMarkup(inline_keyboard=[[button]])
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -1295,7 +1302,7 @@ class RemnaWaveWebhookService:
             await db.commit()
 
         await self._notify_user(
-            user, 'WEBHOOK_SUB_ENABLED', reply_markup=self._get_connect_keyboard(user), subscription=subscription
+            user, 'WEBHOOK_SUB_ENABLED', reply_markup=self._get_connect_keyboard(user, subscription), subscription=subscription
         )
 
     async def _handle_user_limited(
@@ -1689,6 +1696,16 @@ class RemnaWaveWebhookService:
         new_crypto_link = data.get('subscriptionCryptoLink') or (data.get('happ') or {}).get('cryptoLink', '')
         changed = False
 
+        # Прокси ищет настройку AdBlock по shortUuid, который меняется при перевыпуске.
+        nested_user = data.get('user') if isinstance(data.get('user'), dict) else {}
+        for value in (data.get('shortUuid'), nested_user.get('shortUuid')):
+            if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{6,64}', value.strip()):
+                short_uuid = value.strip()
+                if subscription.remnawave_short_uuid != short_uuid:
+                    subscription.remnawave_short_uuid = short_uuid
+                    changed = True
+                break
+
         if new_url and self._is_valid_url(new_url) and subscription.subscription_url != new_url:
             subscription.subscription_url = new_url
             changed = True
@@ -1712,7 +1729,7 @@ class RemnaWaveWebhookService:
         await db.commit()
 
         await self._notify_user(
-            user, 'WEBHOOK_SUB_REVOKED', reply_markup=self._get_connect_keyboard(user), subscription=subscription
+            user, 'WEBHOOK_SUB_REVOKED', reply_markup=self._get_connect_keyboard(user, subscription), subscription=subscription
         )
 
     async def _handle_user_created(
@@ -1962,7 +1979,7 @@ class RemnaWaveWebhookService:
         delivered = await self._notify_user(
             user,
             'WEBHOOK_USER_NOT_CONNECTED',
-            reply_markup=self._get_connect_keyboard(user),
+            reply_markup=self._get_connect_keyboard(user, subscription),
             format_kwargs={'hours': str(hours)},
             subscription=subscription,
         )

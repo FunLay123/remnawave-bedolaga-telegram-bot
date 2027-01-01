@@ -170,7 +170,7 @@ async def test_adblock_menu_off_screen(monkeypatch):
     assert enable.style == 'primary'
     assert enable.icon_custom_emoji_id == ACTION_ICON
     assert enable.callback_data == 'sub_adblock:enable'
-    assert _button(callback, 'Назад').callback_data == 'subscription_connect'
+    assert _button(callback, 'Назад').callback_data == 'menu_subscription'
 
 
 @pytest.mark.anyio('asyncio')
@@ -192,11 +192,13 @@ async def test_adblock_menu_on_screen(monkeypatch):
 
 
 @pytest.mark.anyio('asyncio')
-async def test_adblock_enable_sets_flag_and_shows_enabled_screen(monkeypatch):
+@pytest.mark.parametrize('status', ['trial', 'active', 'expired', 'disabled'])
+async def test_adblock_enable_sets_flag_and_shows_enabled_screen(monkeypatch, status):
     callback = _callback('sub_adblock:enable')
     subscription = _subscription(enabled=False)
+    subscription.actual_status = status
     db = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
-    monkeypatch.setattr(adblock_mod, '_resolve_subscription', AsyncMock(return_value=(subscription, 1)))
+    monkeypatch.setattr('app.database.crud.subscription.get_subscription_by_user_id', AsyncMock(return_value=subscription))
 
     await adblock_mod.handle_adblock_enable(callback, _user(), db)
 
@@ -260,4 +262,4 @@ async def test_adblock_multi_tariff_callbacks_carry_sub_id(monkeypatch):
     await adblock_mod.handle_adblock_menu(callback, _user(), AsyncMock())
 
     assert _button(callback, 'Включить').callback_data == 'sub_adblock:enable:7'
-    assert _button(callback, 'Назад').callback_data == 'subscription_connect:7'
+    assert _button(callback, 'Назад').callback_data == 'sm:7'

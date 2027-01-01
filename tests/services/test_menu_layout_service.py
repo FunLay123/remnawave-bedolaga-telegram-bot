@@ -9,6 +9,36 @@ from app.services.menu_layout.context import MenuContext
 from app.services.menu_layout.service import MenuLayoutService
 
 
+def test_builtin_promo_becomes_unstyled_adblock_only_with_subscription(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(type(settings), 'is_adblock_dns_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_subscription_proxy_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    config = {'type': 'builtin', 'action': 'menu_promocode', 'text': {'ru': 'Промокод'}}
+    context = MenuContext(language='ru')
+    assert MenuLayoutService._build_button(config, context, MagicMock()).callback_data == 'menu_promocode'
+    context.subscription = MagicMock(id=42, actual_status='expired', adblock_dns_enabled=False)
+    button = MenuLayoutService._build_button(config, context, MagicMock())
+    assert button.callback_data == 'sub_adblock'
+    assert button.style is None
+
+
+def test_builtin_connect_link_opens_personal_page(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, 'CONNECT_BUTTON_MODE', 'link')
+    monkeypatch.setattr(settings, 'SUBSCRIPTION_PROXY_HOSTS', 'proxy.example')
+    monkeypatch.setattr(type(settings), 'is_multi_tariff_enabled', lambda self: False)
+    sub = MagicMock(subscription_url='https://proxy.example/test')
+    context = MenuContext(language='ru', has_active_subscription=True, subscription=sub)
+    button = MenuLayoutService._build_button(
+        {'type': 'builtin', 'action': 'subscription_connect', 'text': {'ru': 'Подключиться'}}, context, MagicMock()
+    )
+    assert button.url == sub.subscription_url
+    assert button.callback_data is None
+
+
 @pytest.mark.anyio
 async def test_build_button_connect_direct_mode_with_url():
     """Тест: кнопка connect с open_mode=direct и валидным URL должна создавать WebAppInfo."""

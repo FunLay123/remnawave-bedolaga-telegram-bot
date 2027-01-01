@@ -1796,6 +1796,11 @@ class Settings(BaseSettings):
             raise ValueError('Proxy URL must contain a hostname')
         return value
 
+    @field_validator('CONNECT_BUTTON_MODE', mode='before')
+    @classmethod
+    def normalize_connect_button_mode(cls, value: str) -> str:
+        return value.strip().lower()
+
     @field_validator('MAIN_MENU_MODE', mode='before')
     @classmethod
     def normalize_main_menu_mode(cls, value: str | None) -> str:

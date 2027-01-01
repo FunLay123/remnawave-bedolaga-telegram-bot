@@ -69,6 +69,7 @@ logger = structlog.get_logger(__name__)
 def _set_receipt(
     receipt: dict | None,
     *,
+    subscription_id: int | None,
     renewed: bool,
     days: int,
     end_date,
@@ -78,6 +79,7 @@ def _set_receipt(
     """Record what was actually charged so the invoice can report one result."""
     if receipt is not None:
         receipt.update(
+            subscription_id=subscription_id,
             renewed=renewed,
             days=days,
             end_date=end_date,
@@ -1271,6 +1273,7 @@ async def _auto_extend_subscription(
         # finish_checkout уведёт оплаченный заказ в CLAIM_UNCERTAIN.
         _set_receipt(
             receipt,
+            subscription_id=subscription_id,
             renewed=not was_trial,
             days=prepared.period_days,
             end_date=end_date_for_receipt,
@@ -1318,6 +1321,7 @@ async def _auto_extend_subscription(
     # Trial conversion is the first paid activation, not a renewal.
     _set_receipt(
         receipt,
+        subscription_id=subscription_id,
         renewed=not was_trial,
         days=prepared.period_days,
         end_date=new_end_date,
@@ -1821,6 +1825,7 @@ async def _auto_purchase_tariff(
         # заказ в CLAIM_UNCERTAIN.
         _set_receipt(
             receipt,
+            subscription_id=subscription_id,
             renewed=renewed_receipt,
             days=period_days,
             end_date=end_date_for_receipt,
@@ -1859,6 +1864,7 @@ async def _auto_purchase_tariff(
     # Триал→платный = активация, не продление.
     _set_receipt(
         receipt,
+        subscription_id=subscription_id,
         renewed=renewed_receipt,
         days=period_days,
         end_date=end_date_for_receipt,
@@ -2369,6 +2375,7 @@ async def _auto_purchase_daily_tariff(
     # Суточный тариф: триал→платный = активация, иначе продление/смена.
     _set_receipt(
         receipt,
+        subscription_id=getattr(subscription, 'id', None),
         renewed=bool(existing_subscription) and not was_trial_conversion,
         days=1,
         end_date=subscription.end_date if subscription else None,
@@ -4696,6 +4703,7 @@ async def _process_legacy_generic_cart(
         renewed = bool(prepared.context.subscription) and not was_trial_conversion
     _set_receipt(
         receipt,
+        subscription_id=subscription_id,
         renewed=renewed,
         days=selection.period.days,
         end_date=end_date,

@@ -17,6 +17,7 @@ from app.localization.texts import get_texts
 from app.services.subscription_service import SubscriptionService
 from app.utils.decorators import error_handler
 from app.utils.payment_button_styles import apply_button_style
+from app.utils.subscription_utils import direct_connect_url
 
 
 logger = structlog.get_logger(__name__)
@@ -60,16 +61,18 @@ def _build_revoke_confirm_keyboard(
     )
 
 
-def _build_revoke_success_keyboard(language: str) -> InlineKeyboardMarkup:
+def _build_revoke_success_keyboard(language: str, new_url: str | None = None) -> InlineKeyboardMarkup:
     """Build success keyboard: reconnect first, then back to the main menu."""
     texts = get_texts(language)
+    url = direct_connect_url(new_url)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 apply_button_style(
                     InlineKeyboardButton(
                         text=texts.t('SUBSCRIPTION_REVOKE_CONNECT_BTN', '🔗 Подключиться'),
-                        callback_data='subscription_connect',
+                        url=url,
+                        callback_data=None if url else 'subscription_connect',
                     ),
                     'subscription:connect',
                 ),
@@ -255,7 +258,7 @@ async def confirm_subscription_revoke(
                 '<blockquote>Подключитесь заново: старая ссылка и устройства отключены.</blockquote>'
             ),
         ),
-        reply_markup=_build_revoke_success_keyboard(db_user.language),
+        reply_markup=_build_revoke_success_keyboard(db_user.language, new_url),
         parse_mode='HTML',
     )
 

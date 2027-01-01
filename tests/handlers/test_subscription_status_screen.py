@@ -13,6 +13,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
+
 from app.config import settings
 from app.keyboards.inline import get_subscription_keyboard
 
@@ -81,14 +83,18 @@ def test_inactive_keyboard_never_shows_buy_tariff_in_single_tariff(monkeypatch):
             assert 'menu_buy' not in callbacks, (status, reset_on_payment)
 
 
-def test_inactive_keyboard_hides_dead_actions(monkeypatch):
+@pytest.mark.parametrize('status', ['expired', 'disabled'])
+def test_inactive_keyboard_hides_dead_actions(monkeypatch, status):
     _single_tariff_settings(monkeypatch, reset_on_payment=True, happ=True)
-    callbacks = _callback_data(
-        get_subscription_keyboard('ru', has_subscription=True, subscription=_subscription(status='expired'))
-    )
+    monkeypatch.setattr(type(settings), 'is_adblock_dns_enabled', lambda self: True)
+    monkeypatch.setattr(type(settings), 'is_subscription_proxy_enabled', lambda self: True)
+    keyboard = get_subscription_keyboard('ru', has_subscription=True, subscription=_subscription(status=status))
+    callbacks = _callback_data(keyboard)
 
     assert 'subscription_extend' in callbacks
-    assert 'menu_promocode' in callbacks
+    assert 'menu_promocode' not in callbacks
+    assert 'sub_adblock' in callbacks
+    assert keyboard.inline_keyboard[-2][0].style is None
     assert 'subscription_happ_download' not in callbacks
     assert 'subscription_autopay' not in callbacks
     assert 'subscription_revoke' not in callbacks

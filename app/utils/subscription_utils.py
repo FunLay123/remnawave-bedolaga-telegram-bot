@@ -45,11 +45,28 @@ async def cleanup_duplicate_subscriptions(db: AsyncSession) -> int:
     return total_deleted
 
 
+def direct_connect_url(url: str | None) -> str | None:
+    """В link открываем публичную страницу; внутренний upstream в Telegram не отдаём."""
+    if settings.CONNECT_BUTTON_MODE != 'link' or not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None:
+            return None
+        if settings.is_subscription_proxy_enabled() and parsed.hostname not in settings.get_subscription_proxy_hosts():
+            return None
+    except ValueError:
+        return None
+    return url
+
+
 def get_display_subscription_link(subscription: Subscription | None) -> str | None:
     if not subscription:
         return None
 
     base_link = getattr(subscription, 'subscription_url', None)
+    if settings.CONNECT_BUTTON_MODE == 'link':
+        return direct_connect_url(base_link)
 
     if settings.is_happ_cryptolink_mode():
         crypto_link = getattr(subscription, 'subscription_crypto_link', None)

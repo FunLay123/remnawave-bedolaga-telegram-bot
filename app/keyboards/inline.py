@@ -28,6 +28,7 @@ from app.utils.pricing_utils import (
     format_period_description,
 )
 from app.utils.subscription_utils import (
+    direct_connect_url,
     get_happ_cryptolink_redirect_link,
 )
 
@@ -788,20 +789,22 @@ def get_main_menu_keyboard(
 
     trial_cta = trial_available and not has_active_subscription
     active_trial = has_active_subscription and getattr(subscription, 'is_trial', False)
+    connect_url = None
     if trial_cta:
         connect_text = 'Активировать пробный период'
         connect_callback = 'trial_activate_menu'
     else:
         connect_text = 'Подключиться'
         connect_callback = 'subscription_connect' if has_active_subscription else 'menu_subscription'
+        if has_active_subscription and not settings.is_multi_tariff_enabled():
+            connect_url = direct_connect_url(getattr(subscription, 'subscription_url', None))
 
     keyboard: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
                 text=connect_text,
-                # С подпиской — сразу выбор приложения; без неё подключаться не к чему,
-                # ведём на активацию триала или на экран подписки с покупкой.
-                callback_data=connect_callback,
+                url=connect_url,
+                callback_data=None if connect_url else connect_callback,
                 icon_custom_emoji_id='5084923566848213749',
                 style='primary',
             )
@@ -1422,20 +1425,23 @@ def get_subscription_keyboard(
     # Триалу управление устройствами недоступно: хендлер отклоняет любой trial,
     # поэтому кнопку не показываем даже при превышении лимита.
 
-    # [Перевыпустить] [Промокод]
-    revoke_promo_row: list[InlineKeyboardButton] = []
+    actions: list[InlineKeyboardButton] = []
     if has_subscription and settings.is_subscription_revoke_enabled() and not hide_dead_actions:
-        revoke_promo_row.append(
+        actions.append(
             InlineKeyboardButton(
                 text='Перевыпустить', callback_data='subscription_revoke', icon_custom_emoji_id='4911241630633165627'
             )
         )
-    revoke_promo_row.append(
-        InlineKeyboardButton(
-            text='Промокод', callback_data='menu_promocode', icon_custom_emoji_id='5283232570660634549'
+    if not has_subscription:
+        actions.append(
+            InlineKeyboardButton(
+                text='Промокод', callback_data='menu_promocode', icon_custom_emoji_id='5283232570660634549'
+            )
         )
-    )
-    keyboard.append(revoke_promo_row)
+    elif adblock := get_subscription_adblock_button(language, subscription):
+        actions.append(adblock)
+    if actions:
+        keyboard.append(actions)
 
     if gift_enabled and _GIFT_BUTTON_VISIBLE:
         keyboard.append(
@@ -3530,10 +3536,23 @@ ADBLOCK_BUTTON_ON_ICON = '5335020345717973061'
 ADBLOCK_ACTION_ICON = '5332588449335628124'
 
 
+def get_subscription_adblock_button(language: str, subscription) -> InlineKeyboardButton | None:
+    if not subscription or not settings.is_adblock_dns_enabled() or not settings.is_subscription_proxy_enabled():
+        return None
+    return get_adblock_button(
+        language,
+        getattr(subscription, 'id', None),
+        bool(getattr(subscription, 'adblock_dns_enabled', False)),
+        style=None,
+    )
+
+
 def get_adblock_button(
     language: str = DEFAULT_LANGUAGE,
     sub_id: int | None = None,
     enabled: bool = False,
+    *,
+    style: str | None = 'primary',
 ) -> InlineKeyboardButton:
     texts = get_texts(language)
     callback_data = f'sub_adblock:{sub_id}' if sub_id and settings.is_multi_tariff_enabled() else 'sub_adblock'
@@ -3541,13 +3560,13 @@ def get_adblock_button(
         return InlineKeyboardButton(
             text=texts.t('SUBSCRIPTION_ADBLOCK_BUTTON_ON', 'Реклама отключена'),
             callback_data=callback_data,
-            style='primary',
+            style=style,
             icon_custom_emoji_id=ADBLOCK_BUTTON_ON_ICON,
         )
     return InlineKeyboardButton(
         text=texts.t('SUBSCRIPTION_ADBLOCK_BUTTON_OFF', 'Отключить рекламу'),
         callback_data=callback_data,
-        style='primary',
+        style=style,
         icon_custom_emoji_id=ADBLOCK_BUTTON_OFF_ICON,
     )
 
